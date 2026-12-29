@@ -9,7 +9,7 @@ stack_gap = 10
 stack_direction = "auto"   # auto | down | up
 max_visible = 4
 monitor = "primary"        # primary | cursor | { index = 0 }
-width = 380
+width = 420
 
 [colors]
 background = "#000000"

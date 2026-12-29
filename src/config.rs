@@ -340,7 +340,7 @@ impl Default for PositionConfig {
             stack_direction: StackDirection::Auto,
             max_visible: 4,
             monitor: MonitorTarget::Primary,
-            width: 380,
+            width: 420,
         }
     }
 }
