@@ -8,8 +8,11 @@ pub mod animation;
 pub mod color;
 pub mod config;
 pub mod font;
+pub mod ipc;
+pub mod listener;
 pub mod render;
 pub mod security;
+pub mod suppress;
 pub mod toast;
 #[cfg(windows)]
 pub mod window;
