@@ -130,7 +130,7 @@ pub enum ToastInput {
 }
 
 /// Interactive action button in `<actions>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ToastAction {
     /// Button display label.
     pub content: String,

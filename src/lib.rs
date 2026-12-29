@@ -6,5 +6,7 @@
 
 pub mod color;
 pub mod config;
+pub mod font;
+pub mod render;
 pub mod security;
 pub mod toast;
