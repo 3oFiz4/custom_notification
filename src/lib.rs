@@ -4,6 +4,7 @@
 //! with minimal memory overhead, dominant-color icon gradients, Nerd Font icons,
 //! smooth spawn/fade animations, and full TOML configurability.
 
+pub mod animation;
 pub mod color;
 pub mod config;
 pub mod font;
