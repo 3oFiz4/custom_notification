@@ -3,3 +3,5 @@
 //! Renders native Windows toast notifications using `tiny-skia` and `softbuffer`
 //! with minimal memory overhead, dominant-color icon gradients, Nerd Font icons,
 //! smooth spawn/fade animations, and full TOML configurability.
+
+pub mod config;

@@ -1,0 +1,90 @@
+# Custom Notification configuration
+# Copy to %APPDATA%\custom-notification\config.toml (auto-generated on first run)
+
+[position]
+anchor = "top-right"       # top-right | top-left | top-center | bottom-right | bottom-left | bottom-center
+margin_x = 12
+margin_y = 36              # leaves space for a top status bar
+stack_gap = 10
+stack_direction = "auto"   # auto | down | up
+max_visible = 4
+monitor = "primary"        # primary | cursor | { index = 0 }
+width = 380
+
+[colors]
+background = "#000000"
+no_icon_accent = "#FFFFFF" # used for border & glow when notification has no icon
+# override_accent = "#FF1E2D" # uncomment to disable automatic icon color extraction
+text1 = "#F5F5F5"
+text2 = "#8A8A8A"
+text3 = "#606060"
+attribution = "#4E4E4E"
+app_name = "#E4E4E4"
+control_icon = "#7A7A7A"
+control_icon_hover = "#FFFFFF"
+input_bg = "#060606"
+input_border = "#5C5C5C"
+input_border_focus = "#D7D7D7"
+input_text = "#EBEBEB"
+input_placeholder = "#707070"
+selection_hover_bg = "#181818"
+button_bracket = "#D7D7D7"
+button_text = "#EEEEEE"
+button_hover_bg = "#161616"
+glow_opacity = 0.34
+glow_spread = 0.44
+border_width = 2.0
+border_fade_stop = 0.45
+
+[font]
+family = "JetBrainsMonoNerdFont"
+# path = "C:/Users/You/AppData/Local/Microsoft/Windows/Fonts/JetBrainsMonoNerdFont-Regular.ttf"
+size_title = 15.0
+size_body = 13.5
+size_attribution = 13.0
+size_app_name = 13.0
+size_control = 13.5
+size_icon = 14.0
+glyph_close = "󰅖"
+glyph_menu = "󰍜"
+glyph_input_chevron = "󰅂"
+glyph_select_chevron = "󰅀"
+glyph_select_chevron_up = "󰅃"
+
+[layout]
+padding_x = 16
+padding_y = 14
+icon_size = 52
+icon_gap = 16
+line_gap = 3
+hero_height = 156
+inline_image_height = 144
+input_height = 34
+button_height = 36
+control_gap = 10
+bracket_length = 12.0
+bracket_thickness = 1.5
+show_controls = "interactive" # always | hover | interactive
+
+[animation]
+spawn_style = "slide-and-fade" # slide-and-fade | slide-down | slide-horizontal | fade | none
+fade_style = "slide-and-fade"  # slide-and-fade | fade | none
+spawn_duration_ms = 240
+fade_duration_ms = 200
+reflow_duration_ms = 180
+slide_distance_px = 22.0
+fps = 60
+easing = "cubic-out"           # cubic-out | expo-out | quad-out | linear
+
+[behavior]
+default_duration_ms = 5000
+long_duration_ms = 25000
+pause_on_hover = true
+source = "auto"                # auto | wpndb | winrt | ipc-only
+suppress_native_toast = true
+wpn_poll_interval_ms = 350
+allowed_protocols = ["https", "http", "mailto", "ms-settings"]
+max_image_bytes = 4194304
+max_image_dimension = 2048
+max_xml_bytes = 65536
+muted_apps = []
