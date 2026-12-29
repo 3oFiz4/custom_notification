@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+preview_*.png
+config.local.toml

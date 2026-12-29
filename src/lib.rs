@@ -1,0 +1,5 @@
+//! Custom Windows 10/11 Toast Notification Engine.
+//!
+//! Renders native Windows toast notifications using `tiny-skia` and `softbuffer`
+//! with minimal memory overhead, dominant-color icon gradients, Nerd Font icons,
+//! smooth spawn/fade animations, and full TOML configurability.
