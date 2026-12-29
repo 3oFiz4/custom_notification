@@ -5,3 +5,5 @@
 //! smooth spawn/fade animations, and full TOML configurability.
 
 pub mod config;
+pub mod security;
+pub mod toast;
