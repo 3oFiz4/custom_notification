@@ -92,6 +92,8 @@ pub struct HitRegion {
 pub struct PreparedAssets {
     /// Circularly rendered profile/app icon (`icon_size x icon_size`).
     pub icon: Option<RgbaImage>,
+    /// Small app/website icon rendered beside `app_name` in the top-right header.
+    pub app_badge: Option<RgbaImage>,
     /// Top banner hero image (`width x hero_height`).
     pub hero: Option<RgbaImage>,
     /// Bottom inline image (`width x inline_image_height`).
@@ -137,6 +139,32 @@ impl PreparedAssets {
                 None
             });
 
+        let badge_px = (config.font.size_app_name.round() as u32).clamp(12, 18);
+        let app_badge = toast
+            .app_icon_bytes
+            .as_deref()
+            .and_then(|bytes| {
+                load_cover_image_from_bytes(bytes, badge_px, badge_px, max_bytes, max_dim)
+            })
+            .or_else(|| {
+                toast.app_icon_path.as_deref().and_then(|p| {
+                    if p.is_file() {
+                        load_cover_image(p, badge_px, badge_px, max_bytes, max_dim)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
+                #[cfg(windows)]
+                {
+                    if !toast.app_id.is_empty() {
+                        return load_aumid_icon(&toast.app_id, badge_px);
+                    }
+                }
+                None
+            });
+
         let hero = toast.hero_image.as_ref().and_then(|img| {
             load_toast_image(img, width, config.layout.hero_height, max_bytes, max_dim)
         });
@@ -159,6 +187,7 @@ impl PreparedAssets {
 
         Self {
             icon,
+            app_badge,
             hero,
             inline_img,
             accent,
@@ -193,6 +222,7 @@ impl PreparedAssets {
 
         Self {
             icon,
+            app_badge: None,
             hero,
             inline_img,
             accent,
@@ -401,13 +431,17 @@ impl ToastLayout {
             (None, None)
         };
 
-        // Reserve space on line 1 for `app_name` + controls so `Text1` never jumps on hover.
+        // Reserve space on line 1 for `app_name` (+ optional small app/website badge) + controls
+        // so `Text1` never jumps on hover.
         let mut right_limit_line1 = menu_final_x - 10.0;
         if !toast.app_name.is_empty() {
             let app_label =
                 font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
             let app_w = font.measure_width(&app_label, config.font.size_app_name);
             right_limit_line1 -= app_w + 10.0;
+            if let Some(ref badge) = assets.app_badge {
+                right_limit_line1 -= badge.width() as f32 + 5.0;
+            }
         }
 
         let title_h = font.line_height(config.font.size_title);
@@ -661,7 +695,7 @@ pub fn render_toast(
     }
 
     // 5. Header text lines (Text1 + #attribution, Text2, Text3) and top-right controls.
-    draw_header_text_and_controls(&mut pixmap, toast, &layout, ui, config, font);
+    draw_header_text_and_controls(&mut pixmap, toast, assets, &layout, ui, config, font);
 
     // 6. Interactive inputs & selection dropdowns.
     draw_inputs(&mut pixmap, toast, &layout, ui, config, font);
@@ -810,6 +844,7 @@ fn draw_solid_horizontal_line(
 fn draw_header_text_and_controls(
     pixmap: &mut Pixmap,
     toast: &ToastNotification,
+    assets: &PreparedAssets,
     layout: &ToastLayout,
     ui: &ToastUiState,
     config: &Config,
@@ -859,12 +894,21 @@ fn draw_header_text_and_controls(
         }
     }
 
-    // Always render `app_name` in the top-right header (gliding smoothly left on hover).
+    // Always render `app_name` (and its small app/website icon) in the top-right header,
+    // gliding smoothly left on hover.
     if !toast.app_name.is_empty() {
         let app_label = font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
         let app_w = font.measure_width(&app_label, config.font.size_app_name);
+        let app_h = font.line_height(config.font.size_app_name);
         let app_x = layout.app_name_right_x - app_w;
         let app_y = layout.header_rect.y + config.layout.padding_y as f32;
+        if let Some(ref badge_img) = assets.app_badge {
+            let bw = badge_img.width() as f32;
+            let bh = badge_img.height() as f32;
+            let badge_x = app_x - bw - 5.0;
+            let badge_y = app_y + (app_h - bh) * 0.5;
+            draw_rgba_image(pixmap, badge_img, badge_x, badge_y, false);
+        }
         font.draw_text(
             pixmap,
             &app_label,
