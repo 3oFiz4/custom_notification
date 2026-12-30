@@ -94,11 +94,14 @@ fn run_daemon(config_path: &Path) -> Result<(), String> {
         Config::load_or_create(config_path).map_err(|e| format!("failed to load config: {e}"))?;
     info!(config = %config_path.display(), "starting custom-notification daemon");
 
-    let _suppressor = if config.behavior.suppress_native_toast {
-        Some(NativeToastSuppressor::start())
-    } else {
-        None
-    };
+    if !config.behavior.suppress_native_toast {
+        warn!(
+            "config.behavior.suppress_native_toast is false, but continuous daemon mode \
+             enforces native Windows notification suppression"
+        );
+    }
+    let _suppressor = NativeToastSuppressor::start()
+        .map_err(|e| format!("failed to start native Windows notification suppression: {e}"))?;
 
     let (tx, rx) = mpsc::channel::<ToastNotification>();
     spawn_listeners(&config, tx);

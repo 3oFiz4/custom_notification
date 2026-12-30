@@ -9,7 +9,7 @@ A lightweight, low-memory native Windows 10 & 11 toast notification replacement 
   - Non-destructively suppresses the stock Windows 10/11 toast popup banner via an out-of-context `SetWinEventHook` (`EVENT_OBJECT_SHOW`) while running.
   - Supports standard Windows Toast XML: `Text1` / `Text2` / `Text3`, `#attribution`, `appLogoOverride` (circular profile icon) with app-icon fallback, `hero` top banner image, inline bottom image, `input[type="text"]`, expandable `input[type="selection"]` dropdowns, and corner-bracket action buttons.
 - **Dynamic Icon-Driven Accent & Glow**
-  - Extracts the dominant vibrant color from the notification icon to drive the left edge, top/bottom fading gradient borders, and soft ambient glow.
+  - Extracts the dominant vibrant color from the notification icon to drive the solid accent border and soft ambient glow.
   - When no icon is present, defaults cleanly to white (`#FFFFFF`, configurable) and expands `Text1`, `Text2`, and `Text3` into the icon space.
 - **Zero Hand-Authored SVGs**
   - Renders crisp UI glyphs (`×`, `≡`, `>`, `v`, `^`) directly from installed **JetBrainsMono Nerd Font** (auto-discovered in Windows user/system font folders, with automatic fallback).
@@ -18,7 +18,7 @@ A lightweight, low-memory native Windows 10 & 11 toast notification replacement 
   - Uses `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` so toasts float above all apps without stealing focus (keyboard focus activates only when clicking a text input box).
   - Hardware-composited opacity fades via `SetLayeredWindowAttributes` and idle sleeping for minimal CPU and memory overhead.
 - **Fully Configurable via TOML**
-  - Colors, border width/fade stop, glow opacity/spread, font family/path/sizes, Nerd Font glyphs, screen anchor, margins, monitor target, animations, and security allowlists.
+  - Colors, border width, glow opacity/spread, font family/path/sizes, Nerd Font glyphs, screen anchor, margins, monitor target, animations, and security allowlists.
 
 ## Quick Start
 
@@ -53,7 +53,7 @@ See [config.example.toml](config.example.toml) for every available setting. By d
 
 Key sections:
 - `[position]` — `anchor` (`top-right`, `top-left`, `top-center`, `bottom-right`, `bottom-left`, `bottom-center`), `margin_x`, `margin_y` (defaults to `36` for top status bars), `stack_gap`, `max_visible`, `monitor`, `width`.
-- `[colors]` — `background`, `no_icon_accent`, `override_accent`, text palette, control borders, `glow_opacity`, `glow_spread`, `border_width`, `border_fade_stop`.
+- `[colors]` — `background`, `no_icon_accent`, `override_accent`, text palette, control borders, `glow_opacity`, `glow_spread`, `border_width`.
 - `[font]` — `family`, `path`, per-role font sizes, and Nerd Font glyph codepoints (`glyph_close`, `glyph_menu`, `glyph_input_chevron`, `glyph_select_chevron`, `glyph_select_chevron_up`).
 - `[layout]` — paddings, `icon_size`, `hero_height`, `inline_image_height`, `input_height`, `button_height`, corner bracket dimensions, `show_controls` (`always` | `hover` | `interactive`).
 - `[animation]` — `spawn_style`, `fade_style`, durations, `slide_distance_px`, `fps`, `easing`.

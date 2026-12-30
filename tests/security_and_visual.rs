@@ -128,6 +128,27 @@ fn enforces_image_size_and_dimension_limits() {
         check_image_file_limits(&img_path, 1024 * 1024, 512).unwrap(),
         (128, 128)
     );
+
+    // Chromium/Electron/Vivaldi/Discord save PNG icons with `.tmp` extension — must load cleanly
+    let tmp_icon_path = dir.path().join("chromium-icon.tmp");
+    std::fs::copy(&img_path, &tmp_icon_path).unwrap();
+    let validated = validate_local_image_path(&tmp_icon_path.to_string_lossy()).unwrap();
+    assert_eq!(
+        check_image_file_limits(&validated, 1024 * 1024, 512).unwrap(),
+        (128, 128)
+    );
+    let tmp_toast = ToastNotification {
+        texts: vec!["Chromium".to_owned(), "Icon test".to_owned()],
+        app_logo_override: Some(custom_notification::toast::ToastImage {
+            path: validated,
+            crop: custom_notification::toast::ImageCrop::Circle,
+            alt: String::new(),
+        }),
+        ..ToastNotification::default()
+    };
+    let tmp_assets = PreparedAssets::from_toast(&tmp_toast, &Config::default());
+    assert!(tmp_assets.icon.is_some());
+    assert_ne!(tmp_assets.accent, RgbaColor::WHITE);
     // Rejects dimension > cap (decompression bomb guard)
     assert!(matches!(
         check_image_file_limits(&img_path, 1024 * 1024, 64),
@@ -209,9 +230,11 @@ fn verifies_all_toast_layout_variants_and_softbuffer_packing() {
     assert!(layout_none.icon_rect.is_none());
     assert!((layout_none.text_x - config.layout.padding_x as f32).abs() < f32::EPSILON);
     let border_px = pm_none.pixel(0, 10).unwrap();
-    assert_eq!(
-        (border_px.red(), border_px.green(), border_px.blue()),
-        (255, 255, 255)
+    assert!(
+        border_px.red() > 0
+            && border_px.red() == border_px.green()
+            && border_px.green() == border_px.blue(),
+        "expected visible white hairline border pixel"
     );
 
     // Hero image and inline image variants

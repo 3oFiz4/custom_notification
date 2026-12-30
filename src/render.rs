@@ -6,15 +6,15 @@
 //! - Top hero image and bottom inline image toasts
 //! - Interactive toasts with `input[type="text"]`, expandable `selection` dropdowns,
 //!   and corner-bracket (`┌ ┐ └ ┘`) action buttons
-//! - Dominant-color left border, fading top/bottom borders, and ambient glow
+//! - Dominant-color solid border and ambient glow
 
 use std::path::Path;
 
 use image::imageops::FilterType;
 use image::RgbaImage;
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, Mask, Paint, PathBuilder, Pixmap, PixmapPaint, Point,
+    RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
 use crate::color::extract_dominant_color;
@@ -111,7 +111,22 @@ impl PreparedAssets {
 
         let icon = toast
             .effective_icon_path()
-            .and_then(|p| load_cover_image(p, icon_px, icon_px, max_bytes, max_dim));
+            .and_then(|p| {
+                let loaded = load_cover_image(p, icon_px, icon_px, max_bytes, max_dim);
+                if loaded.is_none() {
+                    tracing::warn!(path = %p.display(), "failed to decode toast icon image");
+                }
+                loaded
+            })
+            .or_else(|| {
+                #[cfg(windows)]
+                {
+                    if !toast.app_id.is_empty() {
+                        return load_aumid_icon(&toast.app_id, icon_px);
+                    }
+                }
+                None
+            });
 
         let hero = toast.hero_image.as_ref().and_then(|img| {
             load_cover_image(
@@ -243,6 +258,20 @@ impl ToastUiState {
     }
 }
 
+/// Placement of the optional `#attribution` label relative to the title block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttributionLayout {
+    /// Drawn inline after the final wrapped title line.
+    Inline {
+        /// Left X coordinate for the attribution text.
+        x: f32,
+        /// Attribution text to draw.
+        text: String,
+    },
+    /// Drawn on its own line immediately below the wrapped title lines.
+    OwnLine(String),
+}
+
 /// Computed layout metrics and hit targets for a single toast frame.
 #[derive(Debug, Clone)]
 pub struct ToastLayout {
@@ -262,6 +291,14 @@ pub struct ToastLayout {
     pub text_max_w: f32,
     /// Top Y origin of the text block.
     pub text_y: f32,
+    /// Wrapped lines for `Text1` (title).
+    pub title_lines: Vec<String>,
+    /// Resolved placement for `#attribution`, if present.
+    pub attribution: Option<AttributionLayout>,
+    /// Wrapped lines for `Text2` (primary body).
+    pub body1_lines: Vec<String>,
+    /// Wrapped lines for `Text3` (secondary body).
+    pub body2_lines: Vec<String>,
     /// Whether top-right `app_name` / menu / close controls are shown.
     pub show_controls: bool,
     /// Close icon rect (when controls visible).
@@ -306,15 +343,112 @@ impl ToastLayout {
         let header_top = cursor_y;
         let has_icon = assets.icon.is_some();
 
+        // When no icon exists, Text1/2/3 take the icon space directly!
+        let text_x = if has_icon {
+            pad_x + icon_size + icon_gap
+        } else {
+            pad_x
+        };
+        let text_max_w = (width_f - text_x - pad_x).max(40.0);
+
+        let show_controls = match config.layout.show_controls {
+            ControlsVisibility::Always => true,
+            ControlsVisibility::Hover => ui.hovered,
+            ControlsVisibility::Interactive => toast.is_interactive() || ui.hovered,
+        };
+
+        let mut right_limit_line1 = width_f - pad_x;
+        let (close_rect, menu_rect) = if show_controls {
+            let btn_sz = 22.0_f32;
+            let ctrl_y = header_top + pad_y - 2.0;
+            let close_r = RectF::new(width_f - pad_x - btn_sz, ctrl_y, btn_sz, btn_sz);
+            let menu_r = RectF::new(close_r.x - btn_sz - 4.0, ctrl_y, btn_sz, btn_sz);
+            hit_regions.push(HitRegion {
+                target: HitTarget::CloseButton,
+                rect: close_r,
+            });
+            hit_regions.push(HitRegion {
+                target: HitTarget::MenuButton,
+                rect: menu_r,
+            });
+            right_limit_line1 = menu_r.x - 10.0;
+            if !toast.app_name.is_empty() {
+                let app_label =
+                    font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
+                let app_w = font.measure_width(&app_label, config.font.size_app_name);
+                right_limit_line1 -= app_w + 10.0;
+            }
+            (Some(close_r), Some(menu_r))
+        } else {
+            (None, None)
+        };
+
         let title_h = font.line_height(config.font.size_title);
         let body_h = font.line_height(config.font.size_body);
-        let line_count = toast.texts.len().clamp(1, 3);
+        let attr_h = font.line_height(config.font.size_attribution);
 
-        let text_block_h = match line_count {
-            1 => title_h,
-            2 => title_h + line_gap + body_h,
-            _ => title_h + line_gap + body_h + line_gap + body_h,
+        let line1_budget = (right_limit_line1 - text_x).max(40.0);
+        let title_lines = toast.text1().map_or_else(Vec::new, |text1| {
+            font.wrap_text(text1, config.font.size_title, line1_budget, text_max_w)
+        });
+
+        let attribution = toast.attribution.as_deref().and_then(|attr_str| {
+            let trimmed = attr_str.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(last_title) = title_lines.last() {
+                let last_right = if title_lines.len() == 1 {
+                    right_limit_line1
+                } else {
+                    width_f - pad_x
+                };
+                let last_w = font.measure_width(last_title, config.font.size_title);
+                let inline_x = text_x + last_w + 16.0;
+                let inline_budget = (last_right - inline_x).max(0.0);
+                let attr_w = font.measure_width(trimmed, config.font.size_attribution);
+                if attr_w <= inline_budget {
+                    return Some(AttributionLayout::Inline {
+                        x: inline_x,
+                        text: trimmed.to_owned(),
+                    });
+                }
+            }
+            Some(AttributionLayout::OwnLine(font.truncate_to_width(
+                trimmed,
+                config.font.size_attribution,
+                text_max_w,
+            )))
+        });
+
+        let body1_lines = toast.text2().map_or_else(Vec::new, |text2| {
+            font.wrap_text(text2, config.font.size_body, text_max_w, text_max_w)
+        });
+        let body2_lines = toast.text3().map_or_else(Vec::new, |text3| {
+            font.wrap_text(text3, config.font.size_body, text_max_w, text_max_w)
+        });
+
+        let mut text_block_h = 0.0_f32;
+        let mut total_blocks = 0_usize;
+        let mut push_block = |count: usize, lh: f32| {
+            if count == 0 {
+                return;
+            }
+            if total_blocks > 0 {
+                text_block_h += line_gap;
+            }
+            text_block_h += lh * count as f32;
+            total_blocks += 1;
         };
+        push_block(title_lines.len(), title_h);
+        if matches!(attribution, Some(AttributionLayout::OwnLine(_))) {
+            push_block(1, attr_h);
+        }
+        push_block(body1_lines.len(), body_h);
+        push_block(body2_lines.len(), body_h);
+        if total_blocks == 0 {
+            text_block_h = title_h;
+        }
 
         let content_h = if has_icon {
             text_block_h.max(icon_size)
@@ -331,38 +465,7 @@ impl ToastLayout {
             None
         };
 
-        // When no icon exists, Text1/2/3 take the icon space directly!
-        let text_x = if has_icon {
-            pad_x + icon_size + icon_gap
-        } else {
-            pad_x
-        };
         let text_y = header_top + (header_h - text_block_h) * 0.5;
-        let text_max_w = (width_f - text_x - pad_x).max(40.0);
-
-        let show_controls = match config.layout.show_controls {
-            ControlsVisibility::Always => true,
-            ControlsVisibility::Hover => ui.hovered,
-            ControlsVisibility::Interactive => toast.is_interactive() || ui.hovered,
-        };
-
-        let (close_rect, menu_rect) = if show_controls {
-            let btn_sz = 22.0_f32;
-            let ctrl_y = header_top + pad_y - 2.0;
-            let close_r = RectF::new(width_f - pad_x - btn_sz, ctrl_y, btn_sz, btn_sz);
-            let menu_r = RectF::new(close_r.x - btn_sz - 4.0, ctrl_y, btn_sz, btn_sz);
-            hit_regions.push(HitRegion {
-                target: HitTarget::CloseButton,
-                rect: close_r,
-            });
-            hit_regions.push(HitRegion {
-                target: HitTarget::MenuButton,
-                rect: menu_r,
-            });
-            (Some(close_r), Some(menu_r))
-        } else {
-            (None, None)
-        };
 
         cursor_y = header_top + header_h;
 
@@ -432,7 +535,7 @@ impl ToastLayout {
             }
             let btn_count = toast.actions.len();
             let btn_h = config.layout.button_height as f32;
-            let btn_gap = if btn_count == 2 { 28.0_f32 } else { 12.0_f32 };
+            let btn_gap = if btn_count == 2 { 16.0_f32 } else { 8.0_f32 };
             let total_gaps = btn_gap * (btn_count.saturating_sub(1) as f32);
             let btn_w = ((inner_w - total_gaps) / (btn_count as f32)).max(48.0);
 
@@ -462,6 +565,10 @@ impl ToastLayout {
             text_x,
             text_max_w,
             text_y,
+            title_lines,
+            attribution,
+            body1_lines,
+            body2_lines,
             show_controls,
             close_rect,
             menu_rect,
@@ -533,16 +640,14 @@ pub fn render_toast(
     // 7. Interactive corner-bracket action buttons.
     draw_action_buttons(&mut pixmap, toast, &layout, assets.accent, ui, config, font);
 
-    // 8. Signature dominant-color border gradient (left solid + top/bottom left-to-right fade).
+    // 8. Solid dominant-color accent border.
     let border_band = if layout.hero_rect.is_some() && !toast.is_interactive() {
-        // Matches hero-image mockup: bright border wraps the header/text section + subtle top edge.
-        draw_top_accent_line(
+        draw_solid_horizontal_line(
             &mut pixmap,
             0.0,
             width_f,
             assets.accent.with_alpha_f32(0.55),
             1.0,
-            config.colors.border_fade_stop,
         );
         layout.header_rect
     } else {
@@ -560,6 +665,18 @@ pub fn copy_pixmap_to_softbuffer(pixmap: &Pixmap, dst: &mut [u32]) {
         let g = u32::from(src.green());
         let b = u32::from(src.blue());
         *out = (r << 16) | (g << 8) | b;
+    }
+}
+
+/// Pack a premultiplied `tiny_skia::Pixmap` into Win32 `UpdateLayeredWindow` `0xAARRGGBB`
+/// (premultiplied BGRA in little-endian memory order).
+pub fn copy_pixmap_to_premul_bgra(pixmap: &Pixmap, dst: &mut [u32]) {
+    for (src, out) in pixmap.pixels().iter().zip(dst.iter_mut()) {
+        let a = u32::from(src.alpha());
+        let r = u32::from(src.red());
+        let g = u32::from(src.green());
+        let b = u32::from(src.blue());
+        *out = (a << 24) | (r << 16) | (g << 8) | b;
     }
 }
 
@@ -615,57 +732,50 @@ fn draw_accent_border(pixmap: &mut Pixmap, band: RectF, accent: RgbaColor, confi
     if bw <= 0.01 {
         return;
     }
-    let fade_stop = config.colors.border_fade_stop;
 
-    // Left vertical solid edge in full accent color.
-    if let Some(left_rect) = Rect::from_xywh(band.x, band.y, bw, band.h) {
-        let mut paint = Paint::default();
-        paint.set_color(accent.to_skia());
-        pixmap.fill_rect(left_rect, &paint, Transform::identity(), None);
-    }
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(accent.to_skia());
 
-    // Top horizontal gradient edge fading from accent (left) to transparent.
-    draw_top_accent_line(pixmap, band.y, band.w, accent, bw, fade_stop);
+    // Top horizontal edge.
+    draw_solid_horizontal_line(pixmap, band.y, band.w, accent, bw);
 
-    // Bottom horizontal gradient edge fading from accent (left) to transparent.
+    // Bottom horizontal edge.
     let bottom_y = (band.y + band.h - bw).max(band.y);
-    draw_top_accent_line(pixmap, bottom_y, band.w, accent, bw, fade_stop);
+    draw_solid_horizontal_line(pixmap, bottom_y, band.w, accent, bw);
+
+    // Left and right vertical edges (inset by `bw` so corners do not double-blend).
+    let side_y = band.y + bw;
+    let side_h = (band.h - bw * 2.0).max(0.0);
+    if side_h > 0.0 {
+        if let Some(left_rect) = Rect::from_xywh(band.x, side_y, bw, side_h) {
+            pixmap.fill_rect(left_rect, &paint, Transform::identity(), None);
+        }
+        let right_x = (band.x + band.w - bw).max(band.x);
+        if let Some(right_rect) = Rect::from_xywh(right_x, side_y, bw, side_h) {
+            pixmap.fill_rect(right_rect, &paint, Transform::identity(), None);
+        }
+    }
 }
 
-fn draw_top_accent_line(
+fn draw_solid_horizontal_line(
     pixmap: &mut Pixmap,
     y: f32,
     width: f32,
     accent: RgbaColor,
     thickness: f32,
-    fade_stop: f32,
 ) {
-    let fade_end_x = (width * fade_stop).max(12.0);
-    let Some(rect) = Rect::from_xywh(0.0, y, fade_end_x.min(width), thickness) else {
+    let Some(rect) = Rect::from_xywh(0.0, y, width, thickness) else {
         return;
     };
-    let start_col = accent.to_skia();
-    let mid_col = accent.with_alpha_f32(0.45).to_skia();
-    let end_col = Color::from_rgba8(accent.r, accent.g, accent.b, 0);
-
-    if let Some(shader) = LinearGradient::new(
-        Point::from_xy(0.0, y),
-        Point::from_xy(fade_end_x, y),
-        vec![
-            GradientStop::new(0.0, start_col),
-            GradientStop::new(0.45, mid_col),
-            GradientStop::new(1.0, end_col),
-        ],
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        let paint = Paint {
-            shader,
-            anti_alias: false,
-            ..Paint::default()
-        };
-        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-    }
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(accent.to_skia());
+    pixmap.fill_rect(rect, &paint, Transform::identity(), None);
 }
 
 fn draw_header_text_and_controls(
@@ -734,80 +844,96 @@ fn draw_header_text_and_controls(
                 config.font.size_app_name,
                 config.colors.app_name,
             );
-            right_limit_line1 = app_x - 10.0;
         }
     }
 
     let title_h = font.line_height(config.font.size_title);
     let body_h = font.line_height(config.font.size_body);
+    let attr_h = font.line_height(config.font.size_attribution);
     let line_gap = config.layout.line_gap as f32;
 
-    // Text1 + inline #attribution
+    // Text1 (wrapped) + inline or own-line #attribution
     let mut line_y = layout.text_y;
-    let line1_budget = (right_limit_line1 - layout.text_x).max(40.0);
-    if let Some(text1) = toast.text1() {
-        let attr_str = toast.attribution.as_deref().unwrap_or("");
-        let (t1_budget, has_attr) = if attr_str.is_empty() {
-            (line1_budget, false)
-        } else {
-            ((line1_budget * 0.62).max(50.0), true)
-        };
-        let t1 = font.truncate_to_width(text1, config.font.size_title, t1_budget);
-        let t1_w = font.draw_text(
-            pixmap,
-            &t1,
-            layout.text_x,
-            line_y,
-            config.font.size_title,
-            config.colors.text1,
-        );
-
-        if has_attr {
-            let attr_x = layout.text_x + t1_w + 16.0;
-            let attr_budget = (right_limit_line1 - attr_x).max(0.0);
-            if attr_budget > 20.0 {
-                let attr_text =
-                    font.truncate_to_width(attr_str, config.font.size_attribution, attr_budget);
-                let attr_y =
-                    line_y + (title_h - font.line_height(config.font.size_attribution)) * 0.5;
-                font.draw_text(
-                    pixmap,
-                    &attr_text,
-                    attr_x,
-                    attr_y,
-                    config.font.size_attribution,
-                    config.colors.attribution,
-                );
+    let mut has_prev_block = !layout.title_lines.is_empty();
+    if has_prev_block {
+        let last_title_idx = layout.title_lines.len().saturating_sub(1);
+        for (idx, line) in layout.title_lines.iter().enumerate() {
+            font.draw_text(
+                pixmap,
+                line,
+                layout.text_x,
+                line_y,
+                config.font.size_title,
+                config.colors.text1,
+            );
+            if idx == last_title_idx {
+                if let Some(AttributionLayout::Inline { x, ref text }) = layout.attribution {
+                    let attr_y = line_y + (title_h - attr_h) * 0.5;
+                    font.draw_text(
+                        pixmap,
+                        text,
+                        x,
+                        attr_y,
+                        config.font.size_attribution,
+                        config.colors.attribution,
+                    );
+                }
             }
+            line_y += title_h;
         }
     }
-    line_y += title_h + line_gap;
 
-    // Text2
-    if let Some(text2) = toast.text2() {
-        let t2 = font.truncate_to_width(text2, config.font.size_body, layout.text_max_w);
+    if let Some(AttributionLayout::OwnLine(ref attr_text)) = layout.attribution {
+        if has_prev_block {
+            line_y += line_gap;
+        }
         font.draw_text(
             pixmap,
-            &t2,
+            attr_text,
             layout.text_x,
             line_y,
-            config.font.size_body,
-            config.colors.text2,
+            config.font.size_attribution,
+            config.colors.attribution,
         );
-        line_y += body_h + line_gap;
+        line_y += attr_h;
+        has_prev_block = true;
     }
 
-    // Text3
-    if let Some(text3) = toast.text3() {
-        let t3 = font.truncate_to_width(text3, config.font.size_body, layout.text_max_w);
-        font.draw_text(
-            pixmap,
-            &t3,
-            layout.text_x,
-            line_y,
-            config.font.size_body,
-            config.colors.text3,
-        );
+    // Text2 (wrapped)
+    if !layout.body1_lines.is_empty() {
+        if has_prev_block {
+            line_y += line_gap;
+        }
+        for line in &layout.body1_lines {
+            font.draw_text(
+                pixmap,
+                line,
+                layout.text_x,
+                line_y,
+                config.font.size_body,
+                config.colors.text2,
+            );
+            line_y += body_h;
+        }
+        has_prev_block = true;
+    }
+
+    // Text3 (wrapped)
+    if !layout.body2_lines.is_empty() {
+        if has_prev_block {
+            line_y += line_gap;
+        }
+        for line in &layout.body2_lines {
+            font.draw_text(
+                pixmap,
+                line,
+                layout.text_x,
+                line_y,
+                config.font.size_body,
+                config.colors.text3,
+            );
+            line_y += body_h;
+        }
     }
 }
 
@@ -820,9 +946,12 @@ fn draw_inputs(
     font: &mut FontEngine,
 ) {
     let ctrl_size = config.font.size_control;
-    let icon_size = config.font.size_icon;
+    let icon_size = ctrl_size.min(config.font.size_icon);
     let ctrl_h = font.line_height(ctrl_size);
     let icon_h = font.line_height(icon_size);
+    let pad_l = 8.0_f32;
+    let text_offset = pad_l + icon_size + 4.0;
+    let text_pad_total = text_offset + pad_l;
 
     for region in &layout.hit_regions {
         match region.target {
@@ -841,7 +970,7 @@ fn draw_inputs(
                 let chevron = font
                     .resolve_icon(&config.font.glyph_input_chevron, ">")
                     .to_owned();
-                let icon_x = region.rect.x + 10.0;
+                let icon_x = region.rect.x + pad_l;
                 let icon_y = region.rect.y + (region.rect.h - icon_h) * 0.5;
                 font.draw_text(
                     pixmap,
@@ -852,7 +981,7 @@ fn draw_inputs(
                     config.colors.input_text,
                 );
 
-                let text_x = region.rect.x + 30.0;
+                let text_x = region.rect.x + text_offset;
                 let text_y = region.rect.y + (region.rect.h - ctrl_h) * 0.5;
                 let value = ui.input_values.get(idx).map_or("", String::as_str);
                 let (display, col) = if value.is_empty() {
@@ -865,8 +994,11 @@ fn draw_inputs(
                 } else {
                     (value, config.colors.input_text)
                 };
-                let clipped =
-                    font.truncate_to_width(display, ctrl_size, (region.rect.w - 42.0).max(20.0));
+                let clipped = font.truncate_to_width(
+                    display,
+                    ctrl_size,
+                    (region.rect.w - text_pad_total).max(20.0),
+                );
                 let drawn_w = font.draw_text(pixmap, &clipped, text_x, text_y, ctrl_size, col);
 
                 if focused {
@@ -875,8 +1007,10 @@ fn draw_inputs(
                     } else {
                         text_x + drawn_w + 1.0
                     };
+                    let caret_pad = (region.rect.h * 0.2).clamp(2.0, 7.0);
+                    let caret_h = (region.rect.h - caret_pad * 2.0).max(4.0);
                     if let Some(caret) =
-                        Rect::from_xywh(caret_x, region.rect.y + 7.0, 1.5, region.rect.h - 14.0)
+                        Rect::from_xywh(caret_x, region.rect.y + caret_pad, 1.0, caret_h)
                     {
                         let mut p = Paint::default();
                         p.set_color(config.colors.input_text.to_skia());
@@ -906,7 +1040,7 @@ fn draw_inputs(
                 font.draw_text(
                     pixmap,
                     &chevron,
-                    region.rect.x + 10.0,
+                    region.rect.x + pad_l,
                     region.rect.y + (region.rect.h - icon_h) * 0.5,
                     icon_size,
                     config.colors.input_text,
@@ -918,12 +1052,15 @@ fn draw_inputs(
                     .find(|it| it.id == selected_id)
                     .or_else(|| items.first())
                     .map_or("", |it| it.content.as_str());
-                let clipped =
-                    font.truncate_to_width(label, ctrl_size, (region.rect.w - 42.0).max(20.0));
+                let clipped = font.truncate_to_width(
+                    label,
+                    ctrl_size,
+                    (region.rect.w - text_pad_total).max(20.0),
+                );
                 font.draw_text(
                     pixmap,
                     &clipped,
-                    region.rect.x + 30.0,
+                    region.rect.x + text_offset,
                     region.rect.y + (region.rect.h - ctrl_h) * 0.5,
                     ctrl_size,
                     config.colors.input_text,
@@ -948,7 +1085,7 @@ fn draw_inputs(
                 let clipped = font.truncate_to_width(
                     &opt.content,
                     ctrl_size,
-                    (region.rect.w - 42.0).max(20.0),
+                    (region.rect.w - text_pad_total).max(20.0),
                 );
                 let text_col = if hovered {
                     config.colors.input_text
@@ -958,7 +1095,7 @@ fn draw_inputs(
                 font.draw_text(
                     pixmap,
                     &clipped,
-                    region.rect.x + 30.0,
+                    region.rect.x + text_offset,
                     region.rect.y + (region.rect.h - ctrl_h) * 0.5,
                     ctrl_size,
                     text_col,
@@ -1154,8 +1291,114 @@ fn load_cover_image(
     max_dim: u32,
 ) -> Option<RgbaImage> {
     check_image_file_limits(path, max_bytes, max_dim).ok()?;
-    let dyn_img = image::open(path).ok()?;
+    let dyn_img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
     Some(resize_cover(&dyn_img.to_rgba8(), target_w, target_h))
+}
+
+/// Fallback: extract the native Windows application icon for an AUMID via
+/// `SHCreateItemFromParsingName("shell:AppsFolder\\<aumid>")` + `IShellItemImageFactory`.
+#[cfg(windows)]
+fn load_aumid_icon(aumid: &str, size: u32) -> Option<RgbaImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    };
+
+    let target = size.clamp(16, 256) as i32;
+    let parsing_name = HSTRING::from(format!(r"shell:AppsFolder\{aumid}"));
+
+    // SAFETY: Standard Shell COM query + GDI bitmap readback with deterministic cleanup.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&parsing_name, None).ok()?;
+        let hbitmap = factory
+            .GetImage(
+                SIZE {
+                    cx: target,
+                    cy: target,
+                },
+                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+
+        let mut bmp = BITMAP::default();
+        let got_obj = GetObjectW(
+            hbitmap,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(std::ptr::addr_of_mut!(bmp).cast()),
+        );
+        if got_obj == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            let _ = DeleteObject(hbitmap);
+            return None;
+        }
+
+        let w = bmp.bmWidth as u32;
+        let h = bmp.bmHeight as u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bmp.bmWidth,
+                biHeight: -bmp.bmHeight, // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
+        };
+
+        let hdc = GetDC(windows::Win32::Foundation::HWND::default());
+        let scanlines = GetDIBits(
+            hdc,
+            hbitmap,
+            0,
+            h,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        if !hdc.is_invalid() {
+            let _ = ReleaseDC(windows::Win32::Foundation::HWND::default(), hdc);
+        }
+        let _ = DeleteObject(hbitmap);
+
+        if scanlines == 0 {
+            return None;
+        }
+
+        // Convert BGRA -> RGBA in place.
+        let mut any_alpha = false;
+        for chunk in bgra.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+            if chunk[3] != 0 {
+                any_alpha = true;
+            }
+        }
+        if !any_alpha {
+            // Some legacy 32-bit HBITMAP icons leave alpha channel 0; treat non-black pixels as opaque.
+            for chunk in bgra.chunks_exact_mut(4) {
+                if chunk[0] != 0 || chunk[1] != 0 || chunk[2] != 0 {
+                    chunk[3] = 255;
+                }
+            }
+        }
+
+        let rgba = RgbaImage::from_raw(w, h, bgra)?;
+        Some(resize_cover(&rgba, size, size))
+    }
 }
 
 /// Center-crop and scale an image to cover `(target_w, target_h)` cleanly.
@@ -1265,11 +1508,11 @@ mod tests {
 
         let (pixmap, layout) = render_toast(&toast, &assets, &ui, &config, &mut font).unwrap();
         assert_eq!(pixmap.width(), config.position.width);
-        assert!(pixmap.height() > 200);
+        assert!(pixmap.height() > 140);
 
         // Verify left-border pixel carries the extracted red accent.
         let left_px = pixmap.pixel(0, 20).unwrap();
-        assert!(left_px.red() > 180 && left_px.blue() < 80);
+        assert!(left_px.red() > left_px.blue() + 20 && left_px.red() > 40);
 
         // Verify interactive hit-testing locates buttons and close button.
         let close_r = layout.close_rect.unwrap();
@@ -1286,5 +1529,66 @@ mod tests {
             layout.hit_test(btn_region.rect.x + 10.0, btn_region.rect.y + 10.0),
             HitTarget::ActionButton(0)
         );
+    }
+
+    #[test]
+    fn draws_solid_border_without_fade_and_wraps_long_title_and_body() {
+        let config = Config::default();
+        let mut font = FontEngine::load(&config.font).unwrap();
+        let short_toast = ToastNotification {
+            texts: vec!["Short title".to_owned(), "Short body".to_owned()],
+            ..ToastNotification::default()
+        };
+        let long_toast = ToastNotification {
+            texts: vec![
+                "This notification title is much longer than the expected toast width so it wraps"
+                    .to_owned(),
+                "This notification body is also deliberately long so that it wraps across multiple lines instead of truncating with an ellipsis."
+                    .to_owned(),
+            ],
+            ..ToastNotification::default()
+        };
+
+        let assets = PreparedAssets::from_in_memory(None, None, None, &config);
+        let short_ui = ToastUiState::from_toast(&short_toast);
+        let long_ui = ToastUiState::from_toast(&long_toast);
+
+        let (_, short_layout) =
+            render_toast(&short_toast, &assets, &short_ui, &config, &mut font).unwrap();
+        let (long_pm, long_layout) =
+            render_toast(&long_toast, &assets, &long_ui, &config, &mut font).unwrap();
+
+        assert!(long_layout.title_lines.len() >= 2);
+        assert!(long_layout.body1_lines.len() >= 2);
+        assert!(long_layout.height > short_layout.height + 20);
+
+        // Border must be a uniform solid hairline across top, bottom, left, and right (no fade).
+        let w = long_pm.width();
+        let h = long_pm.height();
+        let expected_edge = long_pm.pixel(w / 2, 0).unwrap();
+        assert!(
+            expected_edge.red() > 0
+                && expected_edge.red() == expected_edge.green()
+                && expected_edge.green() == expected_edge.blue(),
+            "expected visible white hairline border pixel"
+        );
+        for (px_x, px_y) in [
+            (w / 2, 0),
+            (w - 2, 0),
+            (w - 1, h / 2),
+            (w - 2, h - 1),
+            (w / 2, h - 1),
+        ] {
+            let px = long_pm.pixel(px_x, px_y).unwrap();
+            assert_eq!(
+                (px.red(), px.green(), px.blue()),
+                (
+                    expected_edge.red(),
+                    expected_edge.green(),
+                    expected_edge.blue()
+                ),
+                "expected uniform hairline border pixel at ({px_x}, {px_y})"
+            );
+        }
     }
 }

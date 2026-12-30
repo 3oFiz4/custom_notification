@@ -234,8 +234,10 @@ pub enum ControlsVisibility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SpawnStyle {
-    /// Slide subtly from the anchor edge while fading in.
+    /// Right-to-left wipe with a bright white leading trail (`power3.out`).
     #[default]
+    Wipe,
+    /// Slide subtly from the anchor edge while fading in.
     SlideAndFade,
     /// Slide downward from above while fading in.
     SlideDown,
@@ -251,8 +253,10 @@ pub enum SpawnStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum FadeStyle {
-    /// Slide subtly outward while fading out.
+    /// Organic left-to-right square grid decay (flash white then dissolve).
     #[default]
+    OrganicGrid,
+    /// Slide subtly outward while fading out.
     SlideAndFade,
     /// Pure opacity fade-out.
     Fade,
@@ -393,8 +397,6 @@ pub struct ColorsConfig {
     pub glow_spread: f32,
     /// Border stroke thickness in pixels (`0.0..=8.0`).
     pub border_width: f32,
-    /// Horizontal fraction of width where top/bottom border fades to transparent (`0.05..=1.0`).
-    pub border_fade_stop: f32,
 }
 
 impl Default for ColorsConfig {
@@ -421,8 +423,7 @@ impl Default for ColorsConfig {
             button_hover_bg: RgbaColor::rgb(22, 22, 22),
             glow_opacity: 0.34,
             glow_spread: 0.44,
-            border_width: 2.0,
-            border_fade_stop: 0.45,
+            border_width: 0.25,
         }
     }
 }
@@ -468,7 +469,7 @@ impl Default for FontConfig {
             size_body: 13.5,
             size_attribution: 13.0,
             size_app_name: 13.0,
-            size_control: 13.5,
+            size_control: 10.0,
             size_icon: 14.0,
             glyph_close: "\u{f0156}".to_owned(),
             glyph_menu: "\u{f035c}".to_owned(),
@@ -518,14 +519,14 @@ impl Default for LayoutConfig {
             padding_y: 14,
             icon_size: 52,
             icon_gap: 16,
-            line_gap: 3,
+            line_gap: 1,
             hero_height: 156,
             inline_image_height: 144,
-            input_height: 34,
-            button_height: 36,
-            control_gap: 10,
-            bracket_length: 12.0,
-            bracket_thickness: 1.5,
+            input_height: 16,
+            button_height: 16,
+            control_gap: 6,
+            bracket_length: 6.0,
+            bracket_thickness: 1.0,
             show_controls: ControlsVisibility::Interactive,
         }
     }
@@ -556,10 +557,10 @@ pub struct AnimationConfig {
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
-            spawn_style: SpawnStyle::SlideAndFade,
-            fade_style: FadeStyle::SlideAndFade,
-            spawn_duration_ms: 240,
-            fade_duration_ms: 200,
+            spawn_style: SpawnStyle::Wipe,
+            fade_style: FadeStyle::OrganicGrid,
+            spawn_duration_ms: 570,
+            fade_duration_ms: 480,
             reflow_duration_ms: 180,
             slide_distance_px: 22.0,
             fps: 60,
@@ -604,7 +605,7 @@ impl Default for BehaviorConfig {
             pause_on_hover: true,
             source: ListenerSource::Auto,
             suppress_native_toast: true,
-            wpn_poll_interval_ms: 350,
+            wpn_poll_interval_ms: 100,
             allowed_protocols: vec![
                 "https".to_owned(),
                 "http".to_owned(),
@@ -632,7 +633,6 @@ impl Config {
         self.colors.glow_opacity = self.colors.glow_opacity.clamp(0.0, 1.0);
         self.colors.glow_spread = self.colors.glow_spread.clamp(0.05, 1.0);
         self.colors.border_width = self.colors.border_width.clamp(0.0, 8.0);
-        self.colors.border_fade_stop = self.colors.border_fade_stop.clamp(0.05, 1.0);
 
         self.font.size_title = self.font.size_title.clamp(8.0, 48.0);
         self.font.size_body = self.font.size_body.clamp(8.0, 40.0);
@@ -648,8 +648,8 @@ impl Config {
         self.layout.line_gap = self.layout.line_gap.clamp(0, 24);
         self.layout.hero_height = self.layout.hero_height.clamp(48, 480);
         self.layout.inline_image_height = self.layout.inline_image_height.clamp(48, 480);
-        self.layout.input_height = self.layout.input_height.clamp(22, 64);
-        self.layout.button_height = self.layout.button_height.clamp(24, 64);
+        self.layout.input_height = self.layout.input_height.clamp(14, 64);
+        self.layout.button_height = self.layout.button_height.clamp(14, 64);
         self.layout.control_gap = self.layout.control_gap.clamp(2, 32);
         self.layout.bracket_length = self.layout.bracket_length.clamp(4.0, 32.0);
         self.layout.bracket_thickness = self.layout.bracket_thickness.clamp(0.5, 4.0);

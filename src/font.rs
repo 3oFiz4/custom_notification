@@ -117,7 +117,9 @@ impl FontEngine {
     pub fn line_height(&self, px_size: f32) -> f32 {
         self.font
             .horizontal_line_metrics(px_size)
-            .map_or(px_size * 1.28, |m| m.new_line_size.max(px_size * 1.15))
+            .map_or(px_size * 1.12, |m| {
+                m.new_line_size.min(px_size * 1.14).max(px_size * 1.05)
+            })
     }
 
     /// Baseline ascent in pixels for a given font size.
@@ -156,6 +158,86 @@ impl FontEngine {
         }
         out.push_str(ellipsis);
         out
+    }
+
+    /// Wrap `text` into multiple lines so each line fits within the given width budgets.
+    ///
+    /// `first_line_width` applies to line 0 (for example, when top-right header controls
+    /// reduce the available width on the first line), while `continuation_width` applies
+    /// to all subsequent lines. Prefers breaking at whitespace boundaries and falls back
+    /// to character-level breaks for single words wider than the available line width.
+    #[must_use]
+    pub fn wrap_text(
+        &self,
+        text: &str,
+        px_size: f32,
+        first_line_width: f32,
+        continuation_width: f32,
+    ) -> Vec<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let first_w = first_line_width.max(1.0);
+        let cont_w = continuation_width.max(1.0);
+
+        if self.measure_width(trimmed, px_size) <= first_w {
+            return vec![trimmed.to_owned()];
+        }
+
+        let space_w = self.font.metrics(' ', px_size).advance_width;
+        let mut lines: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut current_w = 0.0_f32;
+
+        let budget_for = |line_idx: usize| if line_idx == 0 { first_w } else { cont_w };
+
+        for word in trimmed.split_whitespace() {
+            let word_w = self.measure_width(word, px_size);
+            let budget = budget_for(lines.len());
+
+            if !current.is_empty() && current_w + space_w + word_w <= budget {
+                current.push(' ');
+                current.push_str(word);
+                current_w += space_w + word_w;
+                continue;
+            }
+
+            if current.is_empty() && word_w <= budget {
+                current.push_str(word);
+                current_w = word_w;
+                continue;
+            }
+
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_w = 0.0;
+                let next_budget = budget_for(lines.len());
+                if word_w <= next_budget {
+                    current.push_str(word);
+                    current_w = word_w;
+                    continue;
+                }
+            }
+
+            // Single word exceeds the line budget: break cleanly on character boundaries.
+            for ch in word.chars() {
+                let ch_w = self.font.metrics(ch, px_size).advance_width;
+                let char_budget = budget_for(lines.len());
+                if !current.is_empty() && current_w + ch_w > char_budget {
+                    lines.push(std::mem::take(&mut current));
+                    current_w = 0.0;
+                }
+                current.push(ch);
+                current_w += ch_w;
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        lines
     }
 
     /// Draw a single line of text into `pixmap` starting at `(origin_x, top_y)`.
@@ -384,5 +466,34 @@ mod tests {
         let truncated = engine.truncate_to_width("Very long notification body text", 14.0, 90.0);
         assert!(truncated.ends_with("..."));
         assert!(engine.measure_width(&truncated, 14.0) <= 92.0);
+    }
+
+    #[test]
+    fn wraps_long_strings_and_unbreakable_words_within_width() {
+        let cfg = FontConfig::default();
+        let engine = FontEngine::load(&cfg).unwrap();
+
+        let lines = engine.wrap_text(
+            "This is a long notification body that should wrap neatly across multiple lines",
+            14.0,
+            120.0,
+            180.0,
+        );
+        assert!(lines.len() >= 3);
+        assert!(engine.measure_width(&lines[0], 14.0) <= 120.5);
+        for line in &lines[1..] {
+            assert!(engine.measure_width(line, 14.0) <= 180.5);
+        }
+
+        let url_lines = engine.wrap_text(
+            "https://example.com/very/long/path/without/any/spaces/at/all",
+            14.0,
+            110.0,
+            110.0,
+        );
+        assert!(url_lines.len() >= 3);
+        for line in &url_lines {
+            assert!(engine.measure_width(line, 14.0) <= 110.5);
+        }
     }
 }

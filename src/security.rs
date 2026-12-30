@@ -142,13 +142,15 @@ pub fn validate_local_image_path(raw_src: &str) -> Result<PathBuf, SecurityError
         .strip_prefix("file:///")
         .or_else(|| trimmed.strip_prefix("FILE:///"))
     {
-        percent_decode(stripped)
+        let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+        percent_decode(without_query)
     } else if let Some(stripped) = trimmed
         .strip_prefix("file://")
         .or_else(|| trimmed.strip_prefix("FILE://"))
     {
         // `file://host/share` is a remote UNC path unless it starts with a drive letter.
-        let decoded = percent_decode(stripped);
+        let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+        let decoded = percent_decode(without_query);
         let bytes = decoded.as_bytes();
         if !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':') {
             return Err(SecurityError::UnsafeImagePath(
@@ -244,7 +246,12 @@ pub fn check_image_file_limits(
             max_bytes
         )));
     }
-    let (w, h) = image::image_dimensions(path).map_err(|err| {
+    let reader = image::ImageReader::open(path)
+        .and_then(image::ImageReader::with_guessed_format)
+        .map_err(|err| {
+            SecurityError::ImageLimitExceeded(format!("failed to read image header: {err}"))
+        })?;
+    let (w, h) = reader.into_dimensions().map_err(|err| {
         SecurityError::ImageLimitExceeded(format!("failed to read image header: {err}"))
     })?;
     if w == 0 || h == 0 || w > max_dimension || h > max_dimension {
@@ -259,9 +266,11 @@ fn has_allowed_image_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
+    // Chromium/Electron/Vivaldi/Discord save Windows toast icons as `.tmp` files
+    // containing raw PNG/JPEG data; magic-byte validation happens in `check_image_file_limits`.
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico"
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" | "tmp"
     )
 }
 

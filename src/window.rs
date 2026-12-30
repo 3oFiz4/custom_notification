@@ -9,23 +9,21 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::num::{NonZeroIsize, NonZeroU32};
-use std::rc::Rc;
+use std::ffi::c_void;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
-    RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
-};
-use softbuffer::{Context, Surface};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -38,19 +36,21 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetWindowLongPtrW, LoadCursorW, PeekMessageW, RegisterClassExW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, PM_REMOVE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_CHAR, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::animation::{compute_stack_positions, AnimPhase, ToastAnimator};
+use crate::animation::{
+    composite_organic_grid_or_init, composite_uniform_alpha_frame, composite_wipe_frame,
+    compute_stack_positions, AnimEffect, AnimPhase, OrganicGridDecay, ToastAnimator,
+};
 use crate::config::{Config, MonitorTarget};
 use crate::font::FontEngine;
 use crate::render::{
-    copy_pixmap_to_softbuffer, render_toast, HitTarget, PreparedAssets, ToastLayout, ToastUiState,
+    copy_pixmap_to_premul_bgra, render_toast, HitTarget, PreparedAssets, ToastLayout, ToastUiState,
 };
 use crate::security::validate_protocol_uri;
 use crate::toast::{ActivationType, ToastDuration, ToastNotification};
@@ -64,40 +64,166 @@ pub enum WindowError {
     /// Win32 API failure.
     #[error("Win32 API error: {0}")]
     Win32(#[from] windows::core::Error),
-    /// `softbuffer` initialization or presentation error.
-    #[error("softbuffer error: {0}")]
+    /// Surface / DIB initialization or presentation error.
+    #[error("surface error: {0}")]
     Softbuffer(String),
     /// Font loading failed.
     #[error("font error: {0}")]
     Font(#[from] crate::font::FontError),
 }
 
-/// Lightweight raw-window-handle wrapper around a Win32 `HWND` for `softbuffer`.
-#[derive(Debug, Clone, Copy)]
-struct Win32Handle {
-    hwnd: NonZeroIsize,
+/// Reusable 32-bit top-down premultiplied BGRA DIB section for zero-allocation
+/// `UpdateLayeredWindow` per-pixel alpha presentation.
+struct LayeredSurface {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
 }
 
-impl Win32Handle {
-    fn from_hwnd(hwnd: HWND) -> Option<Self> {
-        NonZeroIsize::new(hwnd.0 as isize).map(|nz| Self { hwnd: nz })
+impl LayeredSurface {
+    fn new(width: u32, height: u32) -> Result<Self, WindowError> {
+        let mut surface = Self {
+            mem_dc: HDC::default(),
+            bitmap: HBITMAP::default(),
+            old_obj: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        };
+        surface.ensure_size(width, height)?;
+        Ok(surface)
+    }
+
+    fn ensure_size(&mut self, width: u32, height: u32) -> Result<(), WindowError> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h && !self.bits.is_null() {
+            return Ok(());
+        }
+        self.release_gdi();
+
+        // SAFETY: Standard Win32 DIB section allocation for a 32-bit top-down BGRA surface.
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                if !screen_dc.is_invalid() {
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                }
+                return Err(WindowError::Softbuffer(
+                    "CreateCompatibleDC failed".to_owned(),
+                ));
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..BITMAPINFOHEADER::default()
+                },
+                ..BITMAPINFO::default()
+            };
+
+            let mut raw_bits: *mut c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut raw_bits, None, 0);
+            if !screen_dc.is_invalid() {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+            }
+
+            let bitmap = match bitmap {
+                Ok(bmp) if !bmp.is_invalid() && !raw_bits.is_null() => bmp,
+                _ => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(WindowError::Softbuffer(
+                        "CreateDIBSection failed".to_owned(),
+                    ));
+                }
+            };
+
+            let old_obj = SelectObject(mem_dc, bitmap);
+            self.mem_dc = mem_dc;
+            self.bitmap = bitmap;
+            self.old_obj = old_obj;
+            self.bits = raw_bits.cast::<u32>();
+            self.width = w;
+            self.height = h;
+        }
+        Ok(())
+    }
+
+    fn pixels_mut(&mut self) -> &mut [u32] {
+        let len = (self.width as usize).saturating_mul(self.height as usize);
+        if self.bits.is_null() || len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `self.bits` points to `width * height` `u32` pixels owned by `self.bitmap`.
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+    }
+
+    fn present(&self, hwnd: HWND, x: i32, y: i32) {
+        if self.mem_dc.is_invalid() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let dst_pt = POINT { x, y };
+        let src_pt = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: self.width as i32,
+            cy: self.height as i32,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        // SAFETY: Valid layered HWND and premultiplied 32-bit BGRA memory DC.
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                Some(&dst_pt),
+                Some(&size),
+                self.mem_dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+
+    fn release_gdi(&mut self) {
+        // SAFETY: Restoring previous GDI object before deleting owned bitmap and DC.
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                    self.old_obj = HGDIOBJ::default();
+                }
+                if !self.bitmap.is_invalid() {
+                    let _ = DeleteObject(self.bitmap);
+                    self.bitmap = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+        }
+        self.bits = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
     }
 }
 
-impl HasDisplayHandle for Win32Handle {
-    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        let raw = RawDisplayHandle::Windows(WindowsDisplayHandle::new());
-        // SAFETY: `WindowsDisplayHandle` has no borrowed pointers and is valid for the process.
-        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
-    }
-}
-
-impl HasWindowHandle for Win32Handle {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let handle = Win32WindowHandle::new(self.hwnd);
-        let raw = RawWindowHandle::Win32(handle);
-        // SAFETY: `self.hwnd` remains alive for the lifetime of `ToastWindow`.
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        self.release_gdi();
     }
 }
 
@@ -122,7 +248,10 @@ thread_local! {
 /// An active floating notification window.
 struct ToastWindow {
     hwnd: HWND,
-    surface: Surface<Rc<Win32Handle>, Rc<Win32Handle>>,
+    surface: LayeredSurface,
+    base_bgra: Vec<u32>,
+    organic_grid: Option<OrganicGridDecay>,
+    grid_seed: u64,
     toast: ToastNotification,
     assets: PreparedAssets,
     ui: ToastUiState,
@@ -130,8 +259,10 @@ struct ToastWindow {
     animator: ToastAnimator,
     rest_x: i32,
     dirty: bool,
+    needs_present: bool,
     tracking_mouse: bool,
     last_alpha: u8,
+    last_effect: Option<AnimEffect>,
     last_pos: (i32, i32),
     last_size: (u32, u32),
 }
@@ -172,14 +303,9 @@ impl ToastWindow {
             )?
         };
 
-        let handle = Rc::new(
-            Win32Handle::from_hwnd(hwnd)
-                .ok_or_else(|| WindowError::Softbuffer("null HWND returned".to_owned()))?,
-        );
-        let context = Context::new(Rc::clone(&handle))
-            .map_err(|err| WindowError::Softbuffer(err.to_string()))?;
-        let mut surface = Surface::new(&context, handle)
-            .map_err(|err| WindowError::Softbuffer(err.to_string()))?;
+        let mut base_bgra = vec![0u32; (pixmap.width() * pixmap.height()) as usize];
+        copy_pixmap_to_premul_bgra(&pixmap, &mut base_bgra);
+        let surface = LayeredSurface::new(pixmap.width(), pixmap.height())?;
 
         let lifetime_ms = match toast.duration {
             ToastDuration::Short => config.behavior.default_duration_ms,
@@ -193,28 +319,16 @@ impl ToastWindow {
             now,
         );
         let initial_frame = animator.sample(now);
+        let init_x = rest_x + initial_frame.offset_x.round() as i32;
+        let init_y = rest_y + initial_frame.offset_y.round() as i32;
+        let grid_seed = toast.id ^ (hwnd.0 as usize as u64) ^ 0xA5A5_5A5A_1234_5678;
 
-        // SAFETY: Valid HWND with `WS_EX_LAYERED` style.
-        unsafe {
-            let _ =
-                SetLayeredWindowAttributes(hwnd, COLORREF(0), initial_frame.alpha_u8, LWA_ALPHA);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                rest_x + initial_frame.offset_x.round() as i32,
-                rest_y + initial_frame.offset_y.round() as i32,
-                layout.width as i32,
-                layout.height as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-
-        present_pixmap(&mut surface, &pixmap)?;
-
-        Ok(Self {
+        let mut window = Self {
             hwnd,
             surface,
+            base_bgra,
+            organic_grid: None,
+            grid_seed,
             toast,
             assets,
             ui,
@@ -222,14 +336,31 @@ impl ToastWindow {
             animator,
             rest_x,
             dirty: false,
+            needs_present: true,
             tracking_mouse: false,
-            last_alpha: initial_frame.alpha_u8,
-            last_pos: (
-                rest_x + initial_frame.offset_x.round() as i32,
-                rest_y + initial_frame.offset_y.round() as i32,
-            ),
+            last_alpha: 255,
+            last_effect: None,
+            last_pos: (init_x, init_y),
             last_size: (pixmap.width(), pixmap.height()),
-        })
+        };
+
+        window.apply_frame(initial_frame);
+
+        // SAFETY: Valid topmost layered HWND; show without activating or stealing focus.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                init_x,
+                init_y,
+                window.last_size.0 as i32,
+                window.last_size.1 as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+
+        Ok(window)
     }
 
     fn rerender(&mut self, config: &Config, font: &mut FontEngine) -> Result<bool, WindowError> {
@@ -238,34 +369,83 @@ impl ToastWindow {
         else {
             return Ok(false);
         };
-        let size_changed = (pixmap.width(), pixmap.height()) != self.last_size;
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let size_changed = (w, h) != self.last_size;
         self.layout = layout;
+        self.base_bgra.resize((w * h) as usize, 0);
+        copy_pixmap_to_premul_bgra(&pixmap, &mut self.base_bgra);
+        self.surface.ensure_size(w, h)?;
         if size_changed {
-            self.last_size = (pixmap.width(), pixmap.height());
-            // SAFETY: Valid HWND; resize in place without stealing focus.
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    self.last_pos.0,
-                    self.last_pos.1,
-                    self.last_size.0 as i32,
-                    self.last_size.1 as i32,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
+            self.last_size = (w, h);
+            self.organic_grid = None;
         }
-        present_pixmap(&mut self.surface, &pixmap)?;
         self.dirty = false;
+        self.needs_present = true;
         Ok(size_changed)
     }
 
     fn apply_frame(&mut self, frame: crate::animation::AnimFrame) {
         let px = self.rest_x + frame.offset_x.round() as i32;
         let py = frame.screen_y.round() as i32 + frame.offset_y.round() as i32;
-        if (px, py) != self.last_pos {
+        let pos_changed = (px, py) != self.last_pos;
+        let w = self.last_size.0 as usize;
+        let h = self.last_size.1 as usize;
+
+        let pixels_changed = match frame.effect {
+            AnimEffect::Wipe {
+                white_scale,
+                content_scale,
+            } => {
+                composite_wipe_frame(
+                    &self.base_bgra,
+                    self.surface.pixels_mut(),
+                    w,
+                    h,
+                    white_scale,
+                    content_scale,
+                );
+                true
+            }
+            AnimEffect::OrganicGrid { elapsed_secs } => {
+                composite_organic_grid_or_init(
+                    &mut self.organic_grid,
+                    self.grid_seed,
+                    &self.base_bgra,
+                    self.surface.pixels_mut(),
+                    w,
+                    h,
+                    elapsed_secs,
+                );
+                true
+            }
+            AnimEffect::Uniform => {
+                let needs_recomposite = self.needs_present
+                    || self.last_effect != Some(AnimEffect::Uniform)
+                    || frame.alpha_u8 != self.last_alpha;
+                if needs_recomposite {
+                    composite_uniform_alpha_frame(
+                        &self.base_bgra,
+                        self.surface.pixels_mut(),
+                        frame.alpha_u8,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        self.last_alpha = frame.alpha_u8;
+        self.last_effect = Some(frame.effect);
+
+        if pixels_changed || self.needs_present {
             self.last_pos = (px, py);
-            // SAFETY: Valid topmost toast HWND.
+            self.needs_present = false;
+            self.surface.present(self.hwnd, px, py);
+        } else if pos_changed {
+            self.last_pos = (px, py);
+            // SAFETY: Valid topmost toast HWND; move without redrawing pixels.
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -276,14 +456,6 @@ impl ToastWindow {
                     0,
                     SWP_NOACTIVATE | SWP_NOSIZE,
                 );
-            }
-        }
-        if frame.alpha_u8 != self.last_alpha {
-            self.last_alpha = frame.alpha_u8;
-            // SAFETY: Valid layered HWND.
-            unsafe {
-                let _ =
-                    SetLayeredWindowAttributes(self.hwnd, COLORREF(0), frame.alpha_u8, LWA_ALPHA);
             }
         }
     }
@@ -412,14 +584,14 @@ impl ToastManager {
                     || self.active[idx].ui.focused_input.is_some()
                     || self.active[idx].ui.expanded_selection.is_some();
 
-                let frame = self.active[idx].animator.tick(now, pause);
-                self.active[idx].apply_frame(frame);
-
                 if self.active[idx].dirty
                     && self.active[idx].rerender(&self.config, &mut self.font)?
                 {
                     self.reflow_stack(now);
                 }
+
+                let frame = self.active[idx].animator.tick(now, pause);
+                self.active[idx].apply_frame(frame);
 
                 if frame.phase == AnimPhase::Finished {
                     self.active.remove(idx);
@@ -726,29 +898,6 @@ fn launch_safe_uri(uri: &str) {
             windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
         );
     }
-}
-
-fn present_pixmap(
-    surface: &mut Surface<Rc<Win32Handle>, Rc<Win32Handle>>,
-    pixmap: &tiny_skia::Pixmap,
-) -> Result<(), WindowError> {
-    let Some(w) = NonZeroU32::new(pixmap.width()) else {
-        return Ok(());
-    };
-    let Some(h) = NonZeroU32::new(pixmap.height()) else {
-        return Ok(());
-    };
-    surface
-        .resize(w, h)
-        .map_err(|err| WindowError::Softbuffer(err.to_string()))?;
-    let mut buffer = surface
-        .buffer_mut()
-        .map_err(|err| WindowError::Softbuffer(err.to_string()))?;
-    copy_pixmap_to_softbuffer(pixmap, &mut buffer);
-    buffer
-        .present()
-        .map_err(|err| WindowError::Softbuffer(err.to_string()))?;
-    Ok(())
 }
 
 fn enable_dpi_awareness() {
