@@ -96,8 +96,11 @@ impl OrganicGridDecay {
         let w = width.max(1);
         let h = height.max(1);
         let ideal_size = ((w * h) as f32 / Self::TARGET_SQUARE_COUNT).sqrt().max(1.0);
-        let cols = ((w as f32 / ideal_size).round() as usize).max(1);
         let rows = ((h as f32 / ideal_size).round() as usize).max(1);
+        // Derive `cols` from the actual row height so every grid cell stays ~1:1 square
+        // regardless of toast height (preventing stretched rectangular cells).
+        let cell_size = (h as f32 / rows as f32).max(1.0);
+        let cols = ((w as f32 / cell_size).round() as usize).max(1);
 
         let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
         if rng == 0 {

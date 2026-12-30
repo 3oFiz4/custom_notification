@@ -18,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::security::{
-    check_xml_safety, sanitize_text_field, validate_local_image_path, SecurityError, MAX_XML_DEPTH,
-    MAX_XML_ELEMENTS,
+    check_xml_safety, sanitize_text_field, validate_local_image_path, validate_protocol_uri,
+    SecurityError, MAX_XML_DEPTH, MAX_XML_ELEMENTS,
 };
 
 /// Errors produced while parsing a Windows Toast XML payload.
@@ -74,7 +74,7 @@ pub enum ImageCrop {
 }
 
 /// Image attached to a toast (`appLogoOverride`, `hero`, or inline).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ToastImage {
     /// Validated local file path to the image asset.
     pub path: PathBuf,
@@ -84,6 +84,10 @@ pub struct ToastImage {
     /// Accessible alternative text.
     #[serde(default)]
     pub alt: String,
+    /// Eagerly snapshotted raw image bytes (protects against short-lived browser `.tmp` files
+    /// deleted before the UI thread decodes the toast).
+    #[serde(skip)]
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Option inside a `<input type="selection">` dropdown.
@@ -166,6 +170,9 @@ pub struct ToastNotification {
     /// Fallback application icon resolved from Windows handler assets.
     #[serde(default)]
     pub app_icon_path: Option<PathBuf>,
+    /// Eagerly snapshotted fallback icon bytes (from handler `IconUri` or browser favicon cache).
+    #[serde(skip)]
+    pub app_icon_bytes: Option<Vec<u8>>,
     /// Launch arguments or URI when clicking the toast body.
     #[serde(default)]
     pub launch: Option<String>,
@@ -219,6 +226,143 @@ impl ToastNotification {
         None
     }
 
+    /// Returns pre-loaded raw icon bytes if eagerly snapshotted or resolved from cache.
+    #[must_use]
+    pub fn effective_icon_bytes(&self) -> Option<&[u8]> {
+        if let Some(ref logo) = self.app_logo_override {
+            if let Some(ref bytes) = logo.bytes {
+                if !bytes.is_empty() {
+                    return Some(bytes.as_slice());
+                }
+            }
+        }
+        if let Some(ref bytes) = self.app_icon_bytes {
+            if !bytes.is_empty() {
+                return Some(bytes.as_slice());
+            }
+        }
+        None
+    }
+
+    /// Eagerly read local image files into memory (bounded by `max_bytes`) so short-lived
+    /// temporary files (such as Chromium/Vivaldi `Notification Resources\*.tmp` icons deleted
+    /// after a few seconds) remain available when the toast is rendered or dequeued.
+    pub fn snapshot_local_images(&mut self, max_bytes: usize) {
+        if let Some(ref mut logo) = self.app_logo_override {
+            if logo.bytes.is_none() {
+                logo.bytes = read_bounded_image_file(&logo.path, max_bytes);
+            }
+        }
+        if let Some(ref mut hero) = self.hero_image {
+            if hero.bytes.is_none() {
+                hero.bytes = read_bounded_image_file(&hero.path, max_bytes);
+            }
+        }
+        if let Some(ref mut inline) = self.inline_image {
+            if inline.bytes.is_none() {
+                inline.bytes = read_bounded_image_file(&inline.path, max_bytes);
+            }
+        }
+        if self.app_icon_bytes.is_none() {
+            if let Some(ref app_icon) = self.app_icon_path {
+                self.app_icon_bytes = read_bounded_image_file(app_icon, max_bytes);
+            }
+        }
+    }
+
+    /// If `inline_image` and `hero_image` are absent and `Text2` or `Text3` references an image
+    /// file (`...[file_name].[png|jpg|jpeg|webp|gif|bmp|ico|jfif]`), attempt to locate that image
+    /// locally, embed it as `inline_image`, and remove the filename token from the text line.
+    pub fn resolve_embedded_text_image(&mut self, search_dirs: &[PathBuf], max_bytes: usize) {
+        if self.inline_image.is_some() || self.hero_image.is_some() || self.texts.len() < 2 {
+            return;
+        }
+
+        for idx in 1..self.texts.len() {
+            let line = self.texts[idx].clone();
+            let Some((matched_token, cleaned_line)) = extract_image_token_from_text(&line) else {
+                continue;
+            };
+
+            let resolved_path =
+                resolve_local_text_image_path(&matched_token, self.launch.as_deref(), search_dirs);
+            let Some(path) = resolved_path else {
+                continue;
+            };
+
+            let Some(bytes) = read_bounded_image_file(&path, max_bytes) else {
+                continue;
+            };
+
+            self.inline_image = Some(ToastImage {
+                path,
+                crop: ImageCrop::None,
+                alt: matched_token,
+                bytes: Some(bytes),
+            });
+
+            if cleaned_line.is_empty() {
+                self.texts.remove(idx);
+            } else {
+                self.texts[idx] = cleaned_line;
+            }
+            return;
+        }
+    }
+
+    /// Resolve a safe clickable URI exposed by this notification when the user clicks its body.
+    ///
+    /// Checks (in order):
+    /// 1. `launch` directly (e.g. `https://example.com`, `mailto:...`, `ms-settings:...`)
+    /// 2. Embedded URI inside `launch` (e.g. Chromium's `0|1|Default|Vivaldi.XYZ|0|https://...`)
+    /// 3. First `http://`/`https://` URL appearing in `texts`
+    /// 4. First `ActivationType::Protocol` action's `arguments`
+    /// 5. Domain host in `attribution` (promoted to `https://<host>` when `https` is allowed)
+    #[must_use]
+    pub fn resolve_click_uri(&self, allowed_protocols: &[String]) -> Option<String> {
+        if let Some(ref launch) = self.launch {
+            if let Ok(safe) = validate_protocol_uri(launch, allowed_protocols) {
+                return Some(safe);
+            }
+            if let Some(embedded) = extract_uri_from_launch(launch, allowed_protocols) {
+                return Some(embedded);
+            }
+        }
+
+        for line in &self.texts {
+            if let Some(url) = extract_http_url_from_text(line, allowed_protocols) {
+                return Some(url);
+            }
+        }
+
+        for action in &self.actions {
+            if action.activation_type == ActivationType::Protocol {
+                if let Ok(safe) = validate_protocol_uri(&action.arguments, allowed_protocols) {
+                    return Some(safe);
+                }
+            }
+        }
+
+        if let Some(ref attr) = self.attribution {
+            let host = attr.trim().trim_start_matches("via ").trim();
+            if !host.is_empty()
+                && host.contains('.')
+                && !host.contains([' ', '/', '\\', ':', '@', '"', '\''])
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                let candidate = format!("https://{host}");
+                if let Ok(safe) = validate_protocol_uri(&candidate, allowed_protocols) {
+                    return Some(safe);
+                }
+            }
+        }
+
+        None
+    }
+
     /// Returns `true` if this toast contains any interactive controls (inputs or buttons).
     #[must_use]
     pub fn is_interactive(&self) -> bool {
@@ -262,6 +406,7 @@ pub fn parse_toast_xml(xml: &str, max_bytes: usize) -> Result<ToastNotification,
     let mut current_text_is_attribution = false;
     let mut current_text_buf = String::new();
     let mut active_selection_idx: Option<usize> = None;
+    let mut legacy_image_template = false;
 
     loop {
         match reader.read_event() {
@@ -282,6 +427,7 @@ pub fn parse_toast_xml(xml: &str, max_bytes: usize) -> Result<ToastNotification,
                     &mut current_text_is_attribution,
                     &mut current_text_buf,
                     &mut active_selection_idx,
+                    &mut legacy_image_template,
                 )?;
             }
             Ok(Event::Empty(ref start)) => {
@@ -297,6 +443,7 @@ pub fn parse_toast_xml(xml: &str, max_bytes: usize) -> Result<ToastNotification,
                     &mut current_text_is_attribution,
                     &mut current_text_buf,
                     &mut active_selection_idx,
+                    &mut legacy_image_template,
                 )?;
             }
             Ok(Event::Text(text)) => {
@@ -343,6 +490,7 @@ pub fn parse_toast_xml(xml: &str, max_bytes: usize) -> Result<ToastNotification,
     Ok(toast)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_element_start(
     start: &BytesStart<'_>,
     is_empty: bool,
@@ -351,10 +499,17 @@ fn handle_element_start(
     current_text_is_attribution: &mut bool,
     current_text_buf: &mut String,
     active_selection_idx: &mut Option<usize>,
+    legacy_image_template: &mut bool,
 ) -> Result<(), ToastParseError> {
     let tag = std::str::from_utf8(start.local_name().as_ref())?.to_ascii_lowercase();
 
     match tag.as_str() {
+        "binding" => {
+            if let Some(template) = get_attr(start, "template")? {
+                let lower = template.to_ascii_lowercase();
+                *legacy_image_template = lower.starts_with("toastimageandtext");
+            }
+        }
         "toast" => {
             if let Some(launch) = get_attr(start, "launch")? {
                 toast.launch = Some(sanitize_text_field(&launch, 1024));
@@ -391,7 +546,12 @@ fn handle_element_start(
                         .map(|a| sanitize_text_field(&a, 128))
                         .unwrap_or_default();
 
-                    let img = ToastImage { path, crop, alt };
+                    let img = ToastImage {
+                        path,
+                        crop,
+                        alt,
+                        bytes: None,
+                    };
                     match placement.to_ascii_lowercase().as_str() {
                         "applogooverride" => {
                             toast.app_logo_override = Some(ToastImage {
@@ -400,6 +560,12 @@ fn handle_element_start(
                             });
                         }
                         "hero" => toast.hero_image = Some(img),
+                        "" if *legacy_image_template && toast.app_logo_override.is_none() => {
+                            toast.app_logo_override = Some(ToastImage {
+                                crop: ImageCrop::Circle,
+                                ..img
+                            });
+                        }
                         _ => {
                             if toast.inline_image.is_none() {
                                 toast.inline_image = Some(img);
@@ -466,6 +632,13 @@ fn handle_element_start(
             }
         }
         "action" => {
+            // Skip right-click / context-menu actions (e.g. Chromium's
+            // "Go to Vivaldi notification settings" entry) so they don't render as buttons.
+            let is_context_menu = get_attr(start, "placement")?
+                .is_some_and(|p| p.eq_ignore_ascii_case("contextmenu"));
+            if is_context_menu {
+                return Ok(());
+            }
             let content = get_attr(start, "content")?
                 .map(|v| sanitize_text_field(&v, 64))
                 .unwrap_or_default();
@@ -497,6 +670,209 @@ fn handle_element_start(
     }
 
     Ok(())
+}
+
+/// Default local directories searched when a toast's `Text2`/`Text3` mentions a bare image
+/// filename (e.g. `Uploaded vivaldi_NHJHuzoffH.png`).
+#[must_use]
+pub fn default_local_image_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let base = PathBuf::from(profile);
+        for rel in [
+            &["Pictures", "Screenshots"][..],
+            &["Pictures"][..],
+            &["Documents", "ShareX", "Screenshots"][..],
+            &["Downloads"][..],
+            &["Desktop"][..],
+        ] {
+            let mut p = base.clone();
+            for seg in rel {
+                p.push(seg);
+            }
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if tmp.is_dir() && !dirs.contains(&tmp) {
+        dirs.push(tmp);
+    }
+    dirs
+}
+
+fn has_embedded_image_extension(token: &str) -> bool {
+    let Some((_, ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "jfif" | "webp" | "bmp" | "gif" | "ico"
+    )
+}
+
+fn extract_image_token_from_text(line: &str) -> Option<(String, String)> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    for (idx, raw) in tokens.iter().enumerate() {
+        let trimmed = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | ':'
+            )
+        });
+        if trimmed.len() < 5
+            || trimmed.contains("://")
+            || trimmed.starts_with("\\\\")
+            || !has_embedded_image_extension(trimmed)
+        {
+            continue;
+        }
+        let mut remaining = Vec::with_capacity(tokens.len().saturating_sub(1));
+        for (i, t) in tokens.iter().enumerate() {
+            if i != idx {
+                remaining.push(*t);
+            }
+        }
+        let cleaned = remaining.join(" ").trim().to_owned();
+        return Some((trimmed.to_owned(), cleaned));
+    }
+    None
+}
+
+fn resolve_local_text_image_path(
+    token: &str,
+    launch: Option<&str>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    // 1. Direct local path in text (e.g. `C:\Users\...\image.png`).
+    if token.contains(['\\', '/']) {
+        if let Ok(path) = validate_local_image_path(token) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    // 2. Local image path in the toast's `launch` attribute (common for screenshot tools).
+    if let Some(launch_str) = launch {
+        if let Ok(path) = validate_local_image_path(launch_str) {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    // 3. Bare filename lookup across local user screenshot/picture/download directories.
+    let file_name = Path::new(token).file_name()?.to_str()?;
+    for dir in search_dirs {
+        if let Some(found) = find_file_in_dir(dir, file_name, 2) {
+            if let Ok(valid) = validate_local_image_path(&found.to_string_lossy()) {
+                return Some(valid);
+            }
+        }
+    }
+    None
+}
+
+fn find_file_in_dir(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+            {
+                return Some(path);
+            }
+        } else if max_depth > 0 && path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    if max_depth > 0 {
+        // Check newest subdirectories first (e.g. ShareX `YYYY-MM` folders).
+        subdirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        for sub in subdirs.into_iter().take(16) {
+            if let Some(found) = find_file_in_dir(&sub, target_name, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_uri_from_launch(launch: &str, allowed_protocols: &[String]) -> Option<String> {
+    for raw_part in launch.split(|c: char| c == '|' || c.is_whitespace() || c == '"' || c == '\'') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let candidate = part
+            .strip_prefix("url=")
+            .or_else(|| part.strip_prefix("URL="))
+            .or_else(|| part.strip_prefix("uri="))
+            .or_else(|| part.strip_prefix("href="))
+            .unwrap_or(part);
+        if candidate.contains("://") {
+            if let Ok(safe) = validate_protocol_uri(candidate, allowed_protocols) {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
+fn extract_http_url_from_text(line: &str, allowed_protocols: &[String]) -> Option<String> {
+    for raw in line.split_whitespace() {
+        let trimmed = raw
+            .trim_start_matches(['(', '[', '<', '"', '\''])
+            .trim_end_matches([')', ']', '>', '"', '\'', '.', ',', ';', ':', '!', '?']);
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            if let Ok(safe) = validate_protocol_uri(trimmed, allowed_protocols) {
+                return Some(safe);
+            }
+        }
+    }
+    None
+}
+
+fn read_bounded_image_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    // Retry briefly in case the browser just finished writing the `.tmp` file and still holds a transient lock.
+    for attempt in 0..3 {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let len = meta.len() as usize;
+                if len == 0 || len > max_bytes {
+                    return None;
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) if !bytes.is_empty() && bytes.len() <= max_bytes => {
+                        return Some(bytes);
+                    }
+                    Err(err)
+                        if attempt < 2
+                            && (err.kind() == std::io::ErrorKind::PermissionDenied
+                                || err.raw_os_error() == Some(32)) =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    Ok(_) | Err(_) => return None,
+                }
+            }
+            Err(err)
+                if attempt < 2
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(32)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn get_attr(start: &BytesStart<'_>, target: &str) -> Result<Option<String>, ToastParseError> {
@@ -568,5 +944,78 @@ mod tests {
         let unc_xml = r#"<toast><visual><binding><text>Hi</text><image placement="appLogoOverride" src="\\evil.server\share\leak.png"/></binding></visual></toast>"#;
         let parsed = parse_toast_xml(unc_xml, 64 * 1024).unwrap();
         assert!(parsed.app_logo_override.is_none());
+    }
+
+    #[test]
+    fn embeds_local_image_referenced_in_text2_and_strips_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("vivaldi_NHJHuzoffH.png");
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([40, 180, 90, 255]));
+        img.save(&img_path).unwrap();
+
+        let mut toast = ToastNotification {
+            texts: vec![
+                "Discord".to_owned(),
+                "Uploaded vivaldi_NHJHuzoffH.png".to_owned(),
+            ],
+            ..ToastNotification::default()
+        };
+        toast.resolve_embedded_text_image(&[dir.path().to_path_buf()], 1024 * 1024);
+
+        let embedded = toast
+            .inline_image
+            .as_ref()
+            .expect("image should be embedded");
+        assert_eq!(embedded.path, img_path);
+        assert!(embedded.bytes.as_ref().is_some_and(|b| !b.is_empty()));
+        assert_eq!(toast.texts, vec!["Discord", "Uploaded"]);
+    }
+
+    #[test]
+    fn resolves_click_uri_from_chromium_launch_text_and_attribution() {
+        let allowed = vec!["https".to_owned(), "http".to_owned(), "mailto".to_owned()];
+
+        // 1. Chromium pipe-delimited launch payload
+        let chromium = ToastNotification {
+            launch: Some(
+                "0|1|Default|Vivaldi.YAR52RZ5KFIFIIYNXFIE77LHFY|0|https://www.bennish.net/|n#https://www.bennish.net#4"
+                    .to_owned(),
+            ),
+            ..ToastNotification::default()
+        };
+        assert_eq!(
+            chromium.resolve_click_uri(&allowed).as_deref(),
+            Some("https://www.bennish.net/")
+        );
+
+        // 2. URL inside text body
+        let in_text = ToastNotification {
+            texts: vec![
+                "GitHub".to_owned(),
+                "See https://github.com/rust-lang/rust/pull/1.".to_owned(),
+            ],
+            ..ToastNotification::default()
+        };
+        assert_eq!(
+            in_text.resolve_click_uri(&allowed).as_deref(),
+            Some("https://github.com/rust-lang/rust/pull/1")
+        );
+
+        // 3. Attribution domain fallback
+        let attr_only = ToastNotification {
+            attribution: Some("www.bennish.net".to_owned()),
+            ..ToastNotification::default()
+        };
+        assert_eq!(
+            attr_only.resolve_click_uri(&allowed).as_deref(),
+            Some("https://www.bennish.net")
+        );
+
+        // 4. Blocks dangerous schemes even when embedded in launch
+        let unsafe_launch = ToastNotification {
+            launch: Some("0|1|cmd://evil|javascript://alert(1)".to_owned()),
+            ..ToastNotification::default()
+        };
+        assert!(unsafe_launch.resolve_click_uri(&allowed).is_none());
     }
 }

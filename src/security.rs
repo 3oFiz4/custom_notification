@@ -138,17 +138,19 @@ pub fn validate_local_image_path(raw_src: &str) -> Result<PathBuf, SecurityError
         ));
     }
 
-    let normalized = if let Some(stripped) = trimmed
-        .strip_prefix("file:///")
-        .or_else(|| trimmed.strip_prefix("FILE:///"))
-    {
+    let normalized = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("file:///") {
+        let stripped = &trimmed[8..];
         let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
         percent_decode(without_query)
-    } else if let Some(stripped) = trimmed
-        .strip_prefix("file://")
-        .or_else(|| trimmed.strip_prefix("FILE://"))
-    {
-        // `file://host/share` is a remote UNC path unless it starts with a drive letter.
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let stripped = &trimmed[7..];
+        // `file://localhost/C:/...` is a valid local file URI; other hosts are remote UNC paths.
+        let stripped = if stripped.len() >= 10 && stripped[..10].eq_ignore_ascii_case("localhost/")
+        {
+            &stripped[10..]
+        } else {
+            stripped
+        };
         let without_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
         let decoded = percent_decode(without_query);
         let bytes = decoded.as_bytes();
@@ -262,6 +264,38 @@ pub fn check_image_file_limits(
     Ok((w, h))
 }
 
+/// Verify in-memory image bytes' length and header dimensions before decoding full pixels.
+///
+/// # Errors
+/// Returns [`SecurityError::ImageLimitExceeded`] when limits are exceeded or header is unreadable.
+pub fn check_image_bytes_limits(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_dimension: u32,
+) -> Result<(u32, u32), SecurityError> {
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err(SecurityError::ImageLimitExceeded(format!(
+            "buffer size {} exceeds limit {}",
+            bytes.len(),
+            max_bytes
+        )));
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| {
+            SecurityError::ImageLimitExceeded(format!("failed to read image header: {err}"))
+        })?;
+    let (w, h) = reader.into_dimensions().map_err(|err| {
+        SecurityError::ImageLimitExceeded(format!("failed to read image header: {err}"))
+    })?;
+    if w == 0 || h == 0 || w > max_dimension || h > max_dimension {
+        return Err(SecurityError::ImageLimitExceeded(format!(
+            "dimensions {w}x{h} exceed limit {max_dimension}x{max_dimension}"
+        )));
+    }
+    Ok((w, h))
+}
+
 fn has_allowed_image_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -270,7 +304,7 @@ fn has_allowed_image_extension(path: &Path) -> bool {
     // containing raw PNG/JPEG data; magic-byte validation happens in `check_image_file_limits`.
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" | "tmp"
+        "png" | "jpg" | "jpeg" | "jfif" | "webp" | "bmp" | "ico" | "gif" | "tmp"
     )
 }
 

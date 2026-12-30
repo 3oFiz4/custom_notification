@@ -65,6 +65,8 @@ fn blocks_unc_ssrf_path_traversal_and_non_image_files() {
     }
 
     assert!(validate_local_image_path("file:///C:/Users/Public/avatar.png").is_ok());
+    assert!(validate_local_image_path("File:///C:/Users/Public/avatar.gif?v=1").is_ok());
+    assert!(validate_local_image_path("file://localhost/C:/Users/Public/avatar.jfif").is_ok());
     assert!(validate_local_image_path(r"C:\Users\Public\banner.jpg").is_ok());
 }
 
@@ -137,18 +139,33 @@ fn enforces_image_size_and_dimension_limits() {
         check_image_file_limits(&validated, 1024 * 1024, 512).unwrap(),
         (128, 128)
     );
-    let tmp_toast = ToastNotification {
+    let mut tmp_toast = ToastNotification {
         texts: vec!["Chromium".to_owned(), "Icon test".to_owned()],
         app_logo_override: Some(custom_notification::toast::ToastImage {
             path: validated,
             crop: custom_notification::toast::ImageCrop::Circle,
             alt: String::new(),
+            bytes: None,
         }),
         ..ToastNotification::default()
     };
     let tmp_assets = PreparedAssets::from_toast(&tmp_toast, &Config::default());
     assert!(tmp_assets.icon.is_some());
     assert_ne!(tmp_assets.accent, RgbaColor::WHITE);
+
+    // Eagerly snapshotted bytes must survive browser `.tmp` deletion before rendering
+    tmp_toast.snapshot_local_images(1024 * 1024);
+    std::fs::remove_file(&tmp_icon_path).unwrap();
+    assert!(!tmp_icon_path.exists());
+    let snapshotted_assets = PreparedAssets::from_toast(&tmp_toast, &Config::default());
+    assert!(snapshotted_assets.icon.is_some());
+    assert_ne!(snapshotted_assets.accent, RgbaColor::WHITE);
+
+    // Legacy ToastImageAndText02 template maps unplaced <image> to app_logo_override
+    let legacy_xml = r#"<toast><visual><binding template="ToastImageAndText02"><image id="1" src="C:/Temp/site.gif"/><text id="1">Site</text><text id="2">Hello</text></binding></visual></toast>"#;
+    let legacy_parsed = parse_toast_xml(legacy_xml, 64 * 1024).unwrap();
+    assert!(legacy_parsed.app_logo_override.is_some());
+    assert!(legacy_parsed.inline_image.is_none());
     // Rejects dimension > cap (decompression bomb guard)
     assert!(matches!(
         check_image_file_limits(&img_path, 1024 * 1024, 64),

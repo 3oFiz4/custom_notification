@@ -19,17 +19,21 @@ pub fn is_shell_experience_host_path(path: &str) -> bool {
 /// Returns `true` if the window title explicitly identifies a Windows native toast banner.
 #[must_use]
 pub fn is_known_toast_title(title: &str) -> bool {
-    let trimmed = title.trim();
-    trimmed.eq_ignore_ascii_case("New notification")
-        || trimmed.eq_ignore_ascii_case("Windows Shell Experience Host")
+    title.trim().eq_ignore_ascii_case("New notification")
 }
 
-/// Returns `true` if the window title belongs to a non-toast Shell Experience Host flyout
-/// (Action Center, Quick Settings, Volume, Network, Clock, Battery) that must NOT be hidden.
+/// Returns `true` if the title belongs to a non-toast Shell Experience Host flyout.
+///
+/// Excludes Action Center, Notification Center, Quick Settings, Volume, Network, Clock,
+/// Battery, Start/Search, and the generic/empty uninitialized host title.
 #[must_use]
 pub fn is_excluded_shell_flyout_title(title: &str) -> bool {
     let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
     [
+        "Windows Shell Experience Host",
         "Action center",
         "Notification Center",
         "Control Center",
@@ -41,6 +45,8 @@ pub fn is_excluded_shell_flyout_title(title: &str) -> bool {
         "Jump List",
         "Clock",
         "Calendar",
+        "Start",
+        "Search",
     ]
     .iter()
     .any(|excluded| trimmed.eq_ignore_ascii_case(excluded))
@@ -79,12 +85,13 @@ mod imp {
     };
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostThreadMessageW, SetTimer,
-        SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_CREATE,
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, HWND_BOTTOM, MSG,
-        OBJID_WINDOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE,
-        WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER,
+        DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetWindowLongPtrW,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
+        PostThreadMessageW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, GWL_EXSTYLE,
+        HWND_BOTTOM, MSG, OBJID_WINDOW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SW_HIDE, WINEVENT_OUTOFCONTEXT, WM_QUIT, WM_TIMER, WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST,
     };
 
     use super::{
@@ -130,9 +137,11 @@ mod imp {
                     suppress_existing_native_toasts();
 
                     // SAFETY: Out-of-context WinEvent hooks do not inject DLLs into other processes.
+                    // Hook `EVENT_OBJECT_SHOW` (not `EVENT_OBJECT_CREATE`) so hidden/pre-warmed
+                    // Action Center / Notification Center CoreWindows are never touched before layout.
                     let hook_lifecycle = unsafe {
                         SetWinEventHook(
-                            EVENT_OBJECT_CREATE,
+                            EVENT_OBJECT_SHOW,
                             EVENT_OBJECT_SHOW,
                             None,
                             Some(win_event_proc),
@@ -143,7 +152,7 @@ mod imp {
                     };
                     if hook_lifecycle.is_invalid() {
                         let _ = init_tx.send(Err(
-                            "SetWinEventHook(EVENT_OBJECT_CREATE..SHOW) failed".to_owned(),
+                            "SetWinEventHook(EVENT_OBJECT_SHOW) failed".to_owned(),
                         ));
                         return;
                     }
@@ -240,7 +249,7 @@ mod imp {
 
     unsafe extern "system" fn win_event_proc(
         _hook: HWINEVENTHOOK,
-        _event: u32,
+        event: u32,
         hwnd: HWND,
         id_object: i32,
         _id_child: i32,
@@ -248,6 +257,12 @@ mod imp {
         _event_time: u32,
     ) {
         if id_object != OBJID_WINDOW.0 || hwnd.0.is_null() {
+            return;
+        }
+        // Only act on visible windows (or windows being shown) so hidden/pre-warmed
+        // Action Center / Notification Center CoreWindows are never disturbed.
+        // SAFETY: `IsWindowVisible` is safe for any HWND reported by WinEvent hooks.
+        if event != EVENT_OBJECT_SHOW && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return;
         }
         if is_native_windows_toast_window(hwnd) {
@@ -295,16 +310,26 @@ mod imp {
             return false;
         }
 
+        let (w, h, mon_h) = window_and_monitor_size(hwnd);
+        if !is_toast_geometry(w, h, mon_h) {
+            return false;
+        }
+
         if is_known_toast_title(&title) {
-            // Confirm it isn't a full-height panel before hiding.
-            let (w, h, mon_h) = window_and_monitor_size(hwnd);
-            return h == 0 || is_toast_geometry(w, h, mon_h);
+            return true;
         }
 
         // Locale-independent fallback for non-English Windows installations:
-        // match ShellExperienceHost CoreWindows with toast banner geometry.
-        let (w, h, mon_h) = window_and_monitor_size(hwnd);
-        is_toast_geometry(w, h, mon_h)
+        // only match ShellExperienceHost CoreWindows with toast banner geometry AND
+        // non-activating topmost banner styles so Action Center / Notification Center
+        // and interactive flyouts are never suppressed.
+        has_toast_banner_ex_style(hwnd)
+    }
+
+    fn has_toast_banner_ex_style(hwnd: HWND) -> bool {
+        // SAFETY: `GetWindowLongPtrW` is safe for any valid HWND.
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        (ex_style & WS_EX_TOPMOST.0) != 0 && (ex_style & WS_EX_NOACTIVATE.0) != 0
     }
 
     fn is_owned_by_shell_experience_host(hwnd: HWND) -> bool {
@@ -395,6 +420,11 @@ mod tests {
     #[test]
     fn distinguishes_toast_banners_from_action_center_and_flyouts() {
         assert!(is_known_toast_title("New notification"));
+        assert!(!is_known_toast_title("Windows Shell Experience Host"));
+        assert!(is_excluded_shell_flyout_title(
+            "Windows Shell Experience Host"
+        ));
+        assert!(is_excluded_shell_flyout_title(""));
         assert!(is_excluded_shell_flyout_title("Action center"));
         assert!(is_excluded_shell_flyout_title("Notification Center"));
         assert!(is_excluded_shell_flyout_title("Quick settings"));

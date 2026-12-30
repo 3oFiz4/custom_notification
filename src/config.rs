@@ -518,7 +518,7 @@ impl Default for LayoutConfig {
             padding_x: 16,
             padding_y: 14,
             icon_size: 52,
-            icon_gap: 16,
+            icon_gap: 10,
             line_gap: 1,
             hero_height: 156,
             inline_image_height: 144,

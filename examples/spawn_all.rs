@@ -161,6 +161,7 @@ fn build_kitchen_sink(assets: &DemoAssetPaths) -> IpcMessage {
             app_id: "com.squirrel.Discord.Discord".to_owned(),
             app_name: "Discord".to_owned(),
             app_icon_path: Some(assets.app_fallback.clone()),
+            app_icon_bytes: None,
             launch: Some("https://github.com/actions".to_owned()),
             duration: ToastDuration::Long,
             silent: false,
@@ -174,16 +175,19 @@ fn build_kitchen_sink(assets: &DemoAssetPaths) -> IpcMessage {
                 path: assets.icon_crimson.clone(),
                 crop: ImageCrop::Circle,
                 alt: "Alice avatar".to_owned(),
+                bytes: None,
             }),
             hero_image: Some(ToastImage {
                 path: assets.hero_banner.clone(),
                 crop: ImageCrop::None,
                 alt: "CI pipeline hero banner".to_owned(),
+                bytes: None,
             }),
             inline_image: Some(ToastImage {
                 path: assets.inline_banner.clone(),
                 crop: ImageCrop::None,
                 alt: "Build telemetry preview".to_owned(),
+                bytes: None,
             }),
             inputs: vec![
                 ToastInput::Text {
@@ -337,6 +341,7 @@ fn build_all_messages(assets: &DemoAssetPaths) -> Vec<(&'static str, IpcMessage)
                         path: assets.icon_emerald.clone(),
                         crop: ImageCrop::Circle,
                         alt: "Emerald badge".to_owned(),
+                        bytes: None,
                     }),
                     ..ToastNotification::default()
                 }),
@@ -360,11 +365,13 @@ fn build_all_messages(assets: &DemoAssetPaths) -> Vec<(&'static str, IpcMessage)
                         path: assets.icon_amber.clone(),
                         crop: ImageCrop::Circle,
                         alt: "Amber icon".to_owned(),
+                        bytes: None,
                     }),
                     hero_image: Some(ToastImage {
                         path: assets.hero_banner.clone(),
                         crop: ImageCrop::None,
                         alt: "Hero banner".to_owned(),
+                        bytes: None,
                     }),
                     ..ToastNotification::default()
                 }),
@@ -388,11 +395,13 @@ fn build_all_messages(assets: &DemoAssetPaths) -> Vec<(&'static str, IpcMessage)
                         path: assets.icon_violet.clone(),
                         crop: ImageCrop::None,
                         alt: "Violet icon".to_owned(),
+                        bytes: None,
                     }),
                     inline_image: Some(ToastImage {
                         path: assets.inline_banner.clone(),
                         crop: ImageCrop::None,
                         alt: "Inline telemetry banner".to_owned(),
+                        bytes: None,
                     }),
                     ..ToastNotification::default()
                 }),

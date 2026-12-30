@@ -47,7 +47,7 @@ use crate::animation::{
     composite_organic_grid_or_init, composite_uniform_alpha_frame, composite_wipe_frame,
     compute_stack_positions, AnimEffect, AnimPhase, OrganicGridDecay, ToastAnimator,
 };
-use crate::config::{Config, MonitorTarget};
+use crate::config::{Config, ControlsVisibility, MonitorTarget};
 use crate::font::FontEngine;
 use crate::render::{
     copy_pixmap_to_premul_bgra, render_toast, HitTarget, PreparedAssets, ToastLayout, ToastUiState,
@@ -265,6 +265,9 @@ struct ToastWindow {
     last_effect: Option<AnimEffect>,
     last_pos: (i32, i32),
     last_size: (u32, u32),
+    controls_anim_from: f32,
+    controls_anim_to: f32,
+    controls_anim_start: Instant,
 }
 
 impl ToastWindow {
@@ -277,7 +280,19 @@ impl ToastWindow {
         rest_y: i32,
         now: Instant,
     ) -> Result<Self, WindowError> {
-        let ui = ToastUiState::from_toast(&toast);
+        let initial_controls = match config.layout.show_controls {
+            ControlsVisibility::Always => 1.0,
+            ControlsVisibility::Hover => 0.0,
+            ControlsVisibility::Interactive => {
+                if toast.is_interactive() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        let mut ui = ToastUiState::from_toast(&toast);
+        ui.controls_alpha = initial_controls;
         let (pixmap, layout) =
             render_toast(&toast, &assets, &ui, config, font).ok_or_else(|| {
                 WindowError::Softbuffer("failed to allocate initial pixmap".to_owned())
@@ -342,6 +357,9 @@ impl ToastWindow {
             last_effect: None,
             last_pos: (init_x, init_y),
             last_size: (pixmap.width(), pixmap.height()),
+            controls_anim_from: initial_controls,
+            controls_anim_to: initial_controls,
+            controls_anim_start: now,
         };
 
         window.apply_frame(initial_frame);
@@ -458,6 +476,62 @@ impl ToastWindow {
                 );
             }
         }
+    }
+
+    fn tick_controls_animation(&mut self, now: Instant, visibility: ControlsVisibility) -> bool {
+        const CONTROLS_ANIM_DURATION_SECS: f32 = 0.18;
+
+        let target = match visibility {
+            ControlsVisibility::Always => 1.0_f32,
+            ControlsVisibility::Hover => {
+                if self.ui.hovered || self.ui.menu_open {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            }
+            ControlsVisibility::Interactive => {
+                if self.toast.is_interactive() || self.ui.hovered || self.ui.menu_open {
+                    1.0_f32
+                } else {
+                    0.0_f32
+                }
+            }
+        };
+
+        if (target - self.controls_anim_to).abs() > f32::EPSILON {
+            self.controls_anim_from = self.ui.controls_alpha;
+            self.controls_anim_to = target;
+            self.controls_anim_start = now;
+        }
+
+        if (self.ui.controls_alpha - self.controls_anim_to).abs() <= 0.002 {
+            if (self.ui.controls_alpha - self.controls_anim_to).abs() > f32::EPSILON {
+                self.ui.controls_alpha = self.controls_anim_to;
+                self.dirty = true;
+            }
+            return false;
+        }
+
+        let elapsed = now
+            .saturating_duration_since(self.controls_anim_start)
+            .as_secs_f32();
+        let raw_t = (elapsed / CONTROLS_ANIM_DURATION_SECS).clamp(0.0, 1.0);
+        let inv = 1.0 - raw_t;
+        let eased = 1.0 - inv * inv * inv;
+        let next =
+            self.controls_anim_from + (self.controls_anim_to - self.controls_anim_from) * eased;
+
+        if (next - self.ui.controls_alpha).abs() > 0.001 || raw_t >= 1.0 {
+            self.ui.controls_alpha = if raw_t >= 1.0 {
+                self.controls_anim_to
+            } else {
+                next
+            };
+            self.dirty = true;
+        }
+
+        raw_t < 1.0
     }
 
     fn allow_keyboard_focus(&self) {
@@ -583,6 +657,10 @@ impl ToastManager {
                 let pause = (self.config.behavior.pause_on_hover && self.active[idx].ui.hovered)
                     || self.active[idx].ui.focused_input.is_some()
                     || self.active[idx].ui.expanded_selection.is_some();
+
+                if self.active[idx].tick_controls_animation(now, self.config.layout.show_controls) {
+                    any_animating = true;
+                }
 
                 if self.active[idx].dirty
                     && self.active[idx].rerender(&self.config, &mut self.font)?
@@ -779,12 +857,10 @@ impl ToastManager {
                                 }
                             }
                             HitTarget::Body => {
-                                if let Some(ref launch) = win.toast.launch {
-                                    if let Ok(safe_uri) =
-                                        validate_protocol_uri(launch, &allowed_protocols)
-                                    {
-                                        launch_safe_uri(&safe_uri);
-                                    }
+                                if let Some(safe_uri) =
+                                    win.toast.resolve_click_uri(&allowed_protocols)
+                                {
+                                    launch_safe_uri(&safe_uri);
                                 }
                                 win.animator.start_dismiss(now);
                             }

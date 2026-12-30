@@ -6,6 +6,8 @@
 //! - `send [flags]`: Send a custom notification via IPC (or render standalone if daemon is offline).
 //! - `init-config [--config <path>]`: Generate default `config.toml`.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,6 +31,11 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if !args.is_empty() {
+        attach_parent_console_if_present();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -36,7 +43,6 @@ fn main() -> ExitCode {
         .with_target(false)
         .init();
 
-    let args: Vec<String> = env::args().skip(1).collect();
     match run_cli(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
@@ -45,6 +51,19 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(windows)]
+fn attach_parent_console_if_present() {
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: Attaches to an existing parent terminal when invoked with CLI flags;
+    // never allocates a new console window when launched from Explorer or startup.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_present() {}
 
 fn run_cli(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
@@ -177,6 +196,7 @@ fn run_send(config_path: &Path, args: &[String]) -> Result<(), String> {
                     path,
                     crop: ImageCrop::Circle,
                     alt: String::new(),
+                    bytes: None,
                 });
             let hero_image = find_flag_value(args, "--hero")
                 .and_then(|raw| validate_local_image_path(&raw).ok())
@@ -184,6 +204,7 @@ fn run_send(config_path: &Path, args: &[String]) -> Result<(), String> {
                     path,
                     crop: ImageCrop::None,
                     alt: String::new(),
+                    bytes: None,
                 });
             let inline_image = find_flag_value(args, "--inline")
                 .and_then(|raw| validate_local_image_path(&raw).ok())
@@ -191,6 +212,7 @@ fn run_send(config_path: &Path, args: &[String]) -> Result<(), String> {
                     path,
                     crop: ImageCrop::None,
                     alt: String::new(),
+                    bytes: None,
                 });
 
             let toast = ToastNotification {

@@ -20,8 +20,8 @@ use tiny_skia::{
 use crate::color::extract_dominant_color;
 use crate::config::{Config, ControlsVisibility, RgbaColor};
 use crate::font::FontEngine;
-use crate::security::check_image_file_limits;
-use crate::toast::{ToastInput, ToastNotification};
+use crate::security::{check_image_bytes_limits, check_image_file_limits};
+use crate::toast::{ToastImage, ToastInput, ToastNotification};
 
 /// Axis-aligned rectangle in logical toast pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -110,13 +110,22 @@ impl PreparedAssets {
         let width = config.position.width;
 
         let icon = toast
-            .effective_icon_path()
-            .and_then(|p| {
-                let loaded = load_cover_image(p, icon_px, icon_px, max_bytes, max_dim);
-                if loaded.is_none() {
-                    tracing::warn!(path = %p.display(), "failed to decode toast icon image");
-                }
-                loaded
+            .app_logo_override
+            .as_ref()
+            .and_then(|img| load_toast_image(img, icon_px, icon_px, max_bytes, max_dim))
+            .or_else(|| {
+                toast.app_icon_bytes.as_deref().and_then(|bytes| {
+                    load_cover_image_from_bytes(bytes, icon_px, icon_px, max_bytes, max_dim)
+                })
+            })
+            .or_else(|| {
+                toast.app_icon_path.as_deref().and_then(|p| {
+                    if p.is_file() {
+                        load_cover_image(p, icon_px, icon_px, max_bytes, max_dim)
+                    } else {
+                        None
+                    }
+                })
             })
             .or_else(|| {
                 #[cfg(windows)]
@@ -129,18 +138,12 @@ impl PreparedAssets {
             });
 
         let hero = toast.hero_image.as_ref().and_then(|img| {
-            load_cover_image(
-                &img.path,
-                width,
-                config.layout.hero_height,
-                max_bytes,
-                max_dim,
-            )
+            load_toast_image(img, width, config.layout.hero_height, max_bytes, max_dim)
         });
 
         let inline_img = toast.inline_image.as_ref().and_then(|img| {
-            load_cover_image(
-                &img.path,
+            load_toast_image(
+                img,
                 width,
                 config.layout.inline_image_height,
                 max_bytes,
@@ -214,6 +217,8 @@ pub struct ToastUiState {
     pub selected_ids: Vec<String>,
     /// Whether the inline quick-menu is open.
     pub menu_open: bool,
+    /// Smoothly animated visibility (`0.0..=1.0`) for hover-revealed `≡` and `×` icons.
+    pub controls_alpha: f32,
 }
 
 impl ToastUiState {
@@ -254,6 +259,7 @@ impl ToastUiState {
             expanded_selection: None,
             selected_ids,
             menu_open: false,
+            controls_alpha: if toast.is_interactive() { 1.0 } else { 0.0 },
         }
     }
 }
@@ -299,8 +305,12 @@ pub struct ToastLayout {
     pub body1_lines: Vec<String>,
     /// Wrapped lines for `Text3` (secondary body).
     pub body2_lines: Vec<String>,
-    /// Whether top-right `app_name` / menu / close controls are shown.
+    /// Whether top-right menu / close controls are shown (`controls_alpha > 0`).
     pub show_controls: bool,
+    /// Animated opacity/slide progress (`0.0..=1.0`) for menu (`≡`) and close (`×`) icons.
+    pub controls_alpha: f32,
+    /// Right edge X coordinate for the always-visible `app_name` title.
+    pub app_name_right_x: f32,
     /// Close icon rect (when controls visible).
     pub close_rect: Option<RectF>,
     /// Menu icon rect (when controls visible).
@@ -351,18 +361,33 @@ impl ToastLayout {
         };
         let text_max_w = (width_f - text_x - pad_x).max(40.0);
 
-        let show_controls = match config.layout.show_controls {
-            ControlsVisibility::Always => true,
-            ControlsVisibility::Hover => ui.hovered,
-            ControlsVisibility::Interactive => toast.is_interactive() || ui.hovered,
+        let controls_alpha = match config.layout.show_controls {
+            ControlsVisibility::Always => 1.0_f32,
+            ControlsVisibility::Hover => ui.controls_alpha.clamp(0.0, 1.0),
+            ControlsVisibility::Interactive => {
+                if toast.is_interactive() {
+                    1.0_f32
+                } else {
+                    ui.controls_alpha.clamp(0.0, 1.0)
+                }
+            }
         };
+        let show_controls = controls_alpha > 0.01;
 
-        let mut right_limit_line1 = width_f - pad_x;
+        let btn_sz = 22.0_f32;
+        let ctrl_y = header_top + pad_y - 2.0;
+        let close_final_x = width_f - pad_x - btn_sz;
+        let menu_final_x = close_final_x - btn_sz - 4.0;
+        let controls_span = (width_f - pad_x) - (menu_final_x - 10.0);
+
+        // Smoothly glide `app_name` left as `≡` and `×` fade/slide in, while keeping
+        // `app_name` always visible even when un-hovered.
+        let app_name_right_x = (width_f - pad_x) - controls_span * controls_alpha;
+
         let (close_rect, menu_rect) = if show_controls {
-            let btn_sz = 22.0_f32;
-            let ctrl_y = header_top + pad_y - 2.0;
-            let close_r = RectF::new(width_f - pad_x - btn_sz, ctrl_y, btn_sz, btn_sz);
-            let menu_r = RectF::new(close_r.x - btn_sz - 4.0, ctrl_y, btn_sz, btn_sz);
+            let slide_x = (1.0 - controls_alpha) * 6.0;
+            let close_r = RectF::new(close_final_x + slide_x, ctrl_y, btn_sz, btn_sz);
+            let menu_r = RectF::new(menu_final_x + slide_x, ctrl_y, btn_sz, btn_sz);
             hit_regions.push(HitRegion {
                 target: HitTarget::CloseButton,
                 rect: close_r,
@@ -371,17 +396,19 @@ impl ToastLayout {
                 target: HitTarget::MenuButton,
                 rect: menu_r,
             });
-            right_limit_line1 = menu_r.x - 10.0;
-            if !toast.app_name.is_empty() {
-                let app_label =
-                    font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
-                let app_w = font.measure_width(&app_label, config.font.size_app_name);
-                right_limit_line1 -= app_w + 10.0;
-            }
             (Some(close_r), Some(menu_r))
         } else {
             (None, None)
         };
+
+        // Reserve space on line 1 for `app_name` + controls so `Text1` never jumps on hover.
+        let mut right_limit_line1 = menu_final_x - 10.0;
+        if !toast.app_name.is_empty() {
+            let app_label =
+                font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
+            let app_w = font.measure_width(&app_label, config.font.size_app_name);
+            right_limit_line1 -= app_w + 10.0;
+        }
 
         let title_h = font.line_height(config.font.size_title);
         let body_h = font.line_height(config.font.size_body);
@@ -570,6 +597,8 @@ impl ToastLayout {
             body1_lines,
             body2_lines,
             show_controls,
+            controls_alpha,
+            app_name_right_x,
             close_rect,
             menu_rect,
             inline_image_rect,
@@ -786,17 +815,17 @@ fn draw_header_text_and_controls(
     config: &Config,
     font: &mut FontEngine,
 ) {
-    let mut right_limit_line1 = layout.width as f32 - config.layout.padding_x as f32;
-
-    // Draw top-right controls (`app_name`, menu `≡`, close `×`) first so line 1 respects their space.
+    // Draw animated top-right menu (`≡`) and close (`×`) icons when visible.
     if layout.show_controls {
+        let alpha = layout.controls_alpha;
         if let Some(close_r) = layout.close_rect {
             let close_glyph = font.resolve_icon(&config.font.glyph_close, "x").to_owned();
-            let col = if ui.hovered_target == Some(HitTarget::CloseButton) {
+            let base_col = if ui.hovered_target == Some(HitTarget::CloseButton) {
                 config.colors.control_icon_hover
             } else {
                 config.colors.control_icon
             };
+            let col = base_col.with_alpha_f32(alpha);
             let gw = font.measure_width(&close_glyph, config.font.size_icon);
             let gh = font.line_height(config.font.size_icon);
             font.draw_text(
@@ -807,16 +836,16 @@ fn draw_header_text_and_controls(
                 config.font.size_icon,
                 col,
             );
-            right_limit_line1 = close_r.x - 6.0;
         }
 
         if let Some(menu_r) = layout.menu_rect {
             let menu_glyph = font.resolve_icon(&config.font.glyph_menu, "=").to_owned();
-            let col = if ui.hovered_target == Some(HitTarget::MenuButton) || ui.menu_open {
+            let base_col = if ui.hovered_target == Some(HitTarget::MenuButton) || ui.menu_open {
                 config.colors.control_icon_hover
             } else {
                 config.colors.control_icon
             };
+            let col = base_col.with_alpha_f32(alpha);
             let gw = font.measure_width(&menu_glyph, config.font.size_icon);
             let gh = font.line_height(config.font.size_icon);
             font.draw_text(
@@ -827,24 +856,23 @@ fn draw_header_text_and_controls(
                 config.font.size_icon,
                 col,
             );
-            right_limit_line1 = menu_r.x - 10.0;
         }
+    }
 
-        if !toast.app_name.is_empty() {
-            let app_label =
-                font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
-            let app_w = font.measure_width(&app_label, config.font.size_app_name);
-            let app_x = right_limit_line1 - app_w;
-            let app_y = layout.header_rect.y + config.layout.padding_y as f32;
-            font.draw_text(
-                pixmap,
-                &app_label,
-                app_x,
-                app_y,
-                config.font.size_app_name,
-                config.colors.app_name,
-            );
-        }
+    // Always render `app_name` in the top-right header (gliding smoothly left on hover).
+    if !toast.app_name.is_empty() {
+        let app_label = font.truncate_to_width(&toast.app_name, config.font.size_app_name, 110.0);
+        let app_w = font.measure_width(&app_label, config.font.size_app_name);
+        let app_x = layout.app_name_right_x - app_w;
+        let app_y = layout.header_rect.y + config.layout.padding_y as f32;
+        font.draw_text(
+            pixmap,
+            &app_label,
+            app_x,
+            app_y,
+            config.font.size_app_name,
+            config.colors.app_name,
+        );
     }
 
     let title_h = font.line_height(config.font.size_title);
@@ -1283,6 +1311,46 @@ fn draw_rgba_image(pixmap: &mut Pixmap, img: &RgbaImage, dst_x: f32, dst_y: f32,
     );
 }
 
+fn load_toast_image(
+    img: &ToastImage,
+    target_w: u32,
+    target_h: u32,
+    max_bytes: usize,
+    max_dim: u32,
+) -> Option<RgbaImage> {
+    if let Some(ref bytes) = img.bytes {
+        if let Some(loaded) =
+            load_cover_image_from_bytes(bytes, target_w, target_h, max_bytes, max_dim)
+        {
+            return Some(loaded);
+        }
+    }
+    if img.path.is_file() {
+        let loaded = load_cover_image(&img.path, target_w, target_h, max_bytes, max_dim);
+        if loaded.is_none() {
+            tracing::warn!(path = %img.path.display(), "failed to decode toast image");
+        }
+        return loaded;
+    }
+    None
+}
+
+fn load_cover_image_from_bytes(
+    bytes: &[u8],
+    target_w: u32,
+    target_h: u32,
+    max_bytes: usize,
+    max_dim: u32,
+) -> Option<RgbaImage> {
+    check_image_bytes_limits(bytes, max_bytes, max_dim).ok()?;
+    let dyn_img = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    Some(resize_cover(&dyn_img.to_rgba8(), target_w, target_h))
+}
+
 fn load_cover_image(
     path: &Path,
     target_w: u32,
@@ -1316,22 +1384,47 @@ fn load_aumid_icon(aumid: &str, size: u32) -> Option<RgbaImage> {
     };
 
     let target = size.clamp(16, 256) as i32;
-    let parsing_name = HSTRING::from(format!(r"shell:AppsFolder\{aumid}"));
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    if Path::new(aumid).is_file() {
+        candidates.push(aumid.to_owned());
+    }
+    candidates.push(format!(r"shell:AppsFolder\{aumid}"));
+    // Firefox registers `FirefoxToast-<hash>` in WPN, while `shell:AppsFolder` uses `<hash>`.
+    if let Some(stripped) = aumid
+        .strip_prefix("FirefoxToast-")
+        .or_else(|| aumid.strip_prefix("firefoxtoast-"))
+    {
+        if !stripped.is_empty() {
+            candidates.push(format!(r"shell:AppsFolder\{stripped}"));
+        }
+    }
 
     // SAFETY: Standard Shell COM query + GDI bitmap readback with deterministic cleanup.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(&parsing_name, None).ok()?;
-        let hbitmap = factory
-            .GetImage(
-                SIZE {
-                    cx: target,
-                    cy: target,
-                },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
-            .ok()?;
+        let hbitmap = candidates.iter().find_map(|candidate| {
+            let parsing_name = HSTRING::from(candidate.as_str());
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(&parsing_name, None).ok()?;
+            factory
+                .GetImage(
+                    SIZE {
+                        cx: target,
+                        cy: target,
+                    },
+                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                )
+                .or_else(|_| {
+                    factory.GetImage(
+                        SIZE {
+                            cx: target,
+                            cy: target,
+                        },
+                        SIIGBF_BIGGERSIZEOK,
+                    )
+                })
+                .ok()
+        })?;
 
         let mut bmp = BITMAP::default();
         let got_obj = GetObjectW(
